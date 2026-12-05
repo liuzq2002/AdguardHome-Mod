@@ -383,12 +383,6 @@ type statsConfig struct {
 	IgnoredEnabled bool `yaml:"ignored_enabled"`
 }
 
-// Default block host constants.
-const (
-	defaultSafeBrowsingBlockHost = "standard-block.dns.adguard.com"
-	defaultParentalBlockHost     = "family-block.dns.adguard.com"
-)
-
 // defaultSNIQueueNum is the default number of the NFQUEUE queue used to
 // inspect the TLS connections.  It must not be zero, as the zero queue is
 // often used by other software.
@@ -439,6 +433,7 @@ var config = &configuration{
 			CacheOptimisticAnswerTTL: timeutil.Duration(30 * time.Second),
 			CacheOptimisticMaxAge:    timeutil.Duration(12 * time.Hour),
 			EnableDNSSEC:             true,
+			StripECH:                 true,
 
 			EDNSClientSubnet: &dnsforward.EDNSClientSubnet{
 				CustomIP:  netip.Addr{},
@@ -505,16 +500,8 @@ var config = &configuration{
 
 		RewritesEnabled: true,
 
-		ParentalEnabled:     false,
-		SafeBrowsingEnabled: false,
-
-		MaxHTTPSize:           rulelist.DefaultMaxRuleListSize,
-		SafeBrowsingCacheSize: 1 * 1024 * 1024,
-		ParentalCacheSize:     1 * 1024 * 1024,
-		CacheTime:             30,
-
-		ParentalBlockHost:     defaultParentalBlockHost,
-		SafeBrowsingBlockHost: defaultSafeBrowsingBlockHost,
+		MaxHTTPSize: rulelist.DefaultMaxRuleListSize,
+		CacheTime:   30,
 	},
 	Clients: &clientsConfig{
 		Sources: &clientSourcesConfig{
@@ -525,8 +512,10 @@ var config = &configuration{
 		},
 	},
 	SNIFilter: snifilter.Params{
-		QueueNum: defaultSNIQueueNum,
-		Ports:    []uint16{443, 8443},
+		QueueNum:    defaultSNIQueueNum,
+		DNSQueueNum: 0,
+		Ports:       []uint16{443, 8443},
+		HTTPPorts:   []uint16{80},
 	},
 	OSConfig:      &osConfig{},
 	SchemaVersion: configmigrate.LastSchemaVersion,
