@@ -120,15 +120,6 @@ export type DashboardData = {
 export type SettingsData = {
     processing: boolean;
     processingTestUpstream: boolean;
-    processingDhcpStatus: boolean;
-    settingsList?: {
-        parental: {
-            enabled: boolean;
-        };
-        safebrowsing: {
-            enabled: boolean;
-        };
-    };
 };
 
 export type RewritesData = RewriteSettings & {
@@ -331,6 +322,7 @@ export const initialState: RootState = {
         edns_cs_enabled: false,
         disable_ipv6: false,
         dnssec_enabled: false,
+        strip_ech: false,
         upstream_dns_file: '',
         upstream_dns: '',
         fallback_dns: '',
@@ -428,7 +420,6 @@ export const initialState: RootState = {
     settings: {
         processing: true,
         processingTestUpstream: false,
-        processingDhcpStatus: false,
     },
     stats: {
         processingGetConfig: false,
@@ -439,15 +430,11 @@ export const initialState: RootState = {
         customInterval: null,
         dns_queries: [],
         blocked_filtering: [],
-        replaced_parental: [],
-        replaced_safebrowsing: [],
         topBlockedDomains: [],
         topClients: [],
         topQueriedDomains: [],
         num_blocked_filtering: 0,
         num_dns_queries: 0,
-        num_replaced_parental: 0,
-        num_replaced_safebrowsing: 0,
         avg_processing_time: 0,
         timeUnits: TIME_UNITS.HOURS,
         enabled: true,
