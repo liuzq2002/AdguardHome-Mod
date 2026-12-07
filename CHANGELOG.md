@@ -4,10 +4,13 @@
 
 [upstream]: https://github.com/AdguardTeam/AdGuardHome/blob/master/CHANGELOG.md
 
-## 未发布
+## v2026-12-07
 
 ### 新增
 
+- **出站剥 ECH**（`dns.strip_ech`，默认 `true`）：上游回来的 HTTPS 记录里若带 `ech` 参数（SvcParamKey=5），在写给客户端之前摘掉；`alpn`、地址提示等其它参数不动。开着时客户端拿不到 ECH 配置，只能走明文 SNI，SNI 过滤因此看得见它要连的域名；关掉则原样透传，客户端可以继续用 ECH，代价是那类连接对 SNI 过滤不可见。
+- **明文 HTTP 的 Host 拦截**（`internal/snifilter/host.go`、`sni_filter.http_ports`）：SNI 只能看见 TLS 连接，直连 IP 的明文 HTTP 请求没有 SNI，却被 Host 头暴露。现在 `http_ports`（默认 `[80]`）里的连接改按请求头判定：解析请求行与 `Host:` 头（大小写不敏感、去掉端口、IPv6 字面量保留方括号），命中规则同样注入 RST 并写进查询日志。判定与 TLS 连接共用同一套过滤规则，「撤掉 IP 层拦截、只按域名判决」这条路因此才成立。数据不够时返回「需要更多」，等下一个 TCP 段再判。
+- `doc/AdGuardHome.yaml.example`：补上 `http_ports`，并去掉已删除的 `drop_quic` 说明。
 - **强力模式**（`filtering.blocking_mode: strong`）：被拦截的域名回**空解析（NODATA）**，同时对命中规则的 TLS 连接注入 RST。也就是把上面那条 SNI 阻断与 DNS 拦截合成一个开关：应用自己走 DoH（443 端口）或直连 IP 时本来绕过 DNS 过滤，现在也会被 RST 断掉。选这个模式会自动启用 SNI 过滤——`sni_filter` 段里已经没有 `enabled` 键，代码里也没有因为配置没开而跳过注册的路径；在界面里切换时，DNS 那一半立刻生效，RST 那一半会在配置保存时同步启停，不用重启。实现见 `internal/dnsforward/msg.go` 的 `BlockingModeStrong` 分支与 `internal/home/dns.go` 的 `syncSNIFilter`。
 - **SNI 拦截加固**（`internal/snifilter/`）：NFQUEUE 回调新增**快速短路**——只做纯字节比对，非 ClientHello 包零分配、不写日志地立刻放行，只有可能带 SNI 的包才进连接表；包结构与握手缓冲用 `sync.Pool` 复用。**删除 `sni_filter.enabled`**：strong 模式下无条件注册队列，配置与代码里都不再有「因为没开而跳过注册」的路径。新增**队列丢失自愈**：用 `epoll` 监听 netlink socket 的 `EPOLLHUP`/`EPOLLERR`（不可用时退回 `poll`），内核断开队列时立刻重建并重新注册，事件驱动、不轮询。
 - **SNI 进查询日志**：每条解析出 SNI 的 TLS 连接都会写进查询日志，放行的也写——域名就是 SNI，能看到实际连了哪些域名。记录的原因与 DNS 查询分开：被拦的是 `FilteredSNI`（界面显示「已阻止（SNI）」），放行的是 `NotFilteredSNI`（界面显示「已处理（SNI）」），两者都带上命中的规则——命中允许规则的 TLS 连接虽然不再显示成「允许项」，规则本身仍写在详情里。这样一眼就能分辨哪些行是 TLS 连接、哪些是 DNS 查询；接口侧也可以用 `reason=12`（被拦）与 `reason=13`（放行）单独筛。SNI 记录还带**连接的目标地址**（`destination`，形如 `192.0.2.1:443`），补上 DNS 查询本来就没有的那一维——DNS 侧只知道域名，不知道应用最终连到哪个 IP，分析时有用。两者在查询日志里归入独立的「SNI」状态筛选，见下文的「查询日志新增「SNI」状态分类」。主日志不再逐条打印 SNI，只在启动、停止与出错时写。
@@ -32,6 +35,14 @@
 
 ### 移除
 
+- 「家长控制」与「安全浏览」两个检查整体删除：
+  - 后端：`internal/filtering/hashprefix/**`（哈希前缀查询客户端）、`filtering.Checker` 接口、`filtering.Config` 里的两个 checker 与 `Settings` 里的两个开关，以及 host 判定流水线里的这两项。
+  - 接口：`/control/parental/{enable,disable,status}`、`/control/safebrowsing/{enable,disable,status}` 六个接口，连同 `openapi/openapi.yaml` 的 tag、路径与 `blocked_parental`/`blocked_safebrowsing` 两个筛选值。
+  - 配置与客户端：`parental_enabled`/`safebrowsing_enabled`、`parental_block_host`/`safebrowsing_block_host`、两个 cache size，以及每个客户端的同名开关（yaml 与 JSON 各一份）；老配置里残留的键会被忽略，不影响启动。
+  - 统计：`/control/stats` 的 `replaced_parental`、`replaced_safebrowsing`、`num_replaced_parental`、`num_replaced_safebrowsing` 四个字段。
+  - 前端：自定义规则页与查询日志详情页的「禁用家长控制 / 禁用安全浏览」动作、查询日志的「威胁 / 家长控制」原因筛选，以及配套的 26 个语言键。
+  - 编号保留：`filtering.Reason` 的 4、5 与 `stats.Result` 的 3–5 改为占位符，查询日志与统计文件按数值存储，重排会让历史记录错位。
+- 页脚去掉「隐私政策 / 报告错误 / 更新日志」三条指向上游站点的链接。
 - 「DHCP」功能整体删除，不再只是删界面：
   - 后端：`internal/dhcpd/**`（DHCPv4/v6 服务器、租约库、静态租约、RA，约 4200 行）、它依赖的 `internal/dhcpsvc/**`，以及 `internal/aghnet` 里只服务于 DHCP 的探测代码。
   - 接口：`/control/dhcp/status|interfaces|set_config|find_active_dhcp|add_static_lease|remove_static_lease|update_static_lease|reset|reset_leases` 九个接口，以及 `openapi/openapi.yaml`、`AGHTechDoc.md` 里对应的描述。
@@ -39,6 +50,28 @@
   - 客户端与 DNS：不再按 DHCP 租约识别客户端（包括按 MAC 反查 IP），也不再从租约解析本地主机名与 PTR。
   - 依赖：`go.mod` 里删掉 `insomniacslk/dhcp`、`google/gopacket`、`gopacket/gopacket`、`go-ping/ping`、`mdlayher/ethernet`、`mdlayher/packet` 六个直接依赖。
 
+### 修复
+
+- **v6 DNS 队列的拦截此前完全失效**（`internal/snifilter/dnsqueue_linux.go`），三处叠加造成，全部修复：
+  - 规则判定用了 `filter.Settings()` 的原始值，其 `ProtectionEnabled` 恒为 false，而 `CheckHostRules` 只在保护开启时才匹配——队列因此对任何黑名单都不生效。现按 DNS 服务器同样的方式强制打开该标志。
+  - 查询名直接取自 DNS 报文，带尾点（`ads.example.com.`），而规则里没有点，匹配必然失败。现按 `(*Server).filterDNSRequest` 的做法先去掉尾点，并新增 `TestQuestionHost` 锁住。
+  - 队列的启停原先写在 `startSNIFilterLocked` 里，而 `syncSNIFilter` 在非强力模式下提前返回，于是默认拦截模式下根本没有消费者监听队列号。现拆出 `syncDNSQueueLocked`，只由 `sni_filter.dns_queue_num` 决定，与拦截模式无关。
+- **队列应答改为复用 DNS 服务器的逻辑**：新增 `(*Server).NewMsgBlocked`，队列不再自己拼空应答，而是用 `genDNSFilterMessage` 按当前拦截模式（默认 / Null IP / 自定义 IP / NXDOMAIN / REFUSED / 强力）产出应答，并带上 SOA，客户端负缓存行为与走重定向的 v4 一致。
+- **队列拦下的查询现在写进查询日志与统计**：`DNSQueue` 接收 `querylog.QueryLog` 与 `stats.Interface`，命中规则时写入与 DNS 服务器同样的条目，界面里不再是一片黑盒。
+- **TCP 应答的序号算错**：伪造的响应把「查询 payload 长度 + 查询序号」当成自己的 seq、ack 只加 1，客户端会丢弃该段，TCP 上的拦截等于没做。现按 RFC 9293 改为「seq = 客户端的 ack、ack = 查询序号 + 查询占用字节」，与 `resetSegment` 的算法一致。
+- **UDP 校验和的伪首部长度只取低 8 位**：应答超过 255 字节（带 SOA 或 Null IP 记录时必然如此）校验和即错，客户端整包丢弃。改为完整 16 位（IPv4）/ 32 位（IPv6），并新增 `TestBuildDNSDatagramChecksumLargePayload`。
+- **v6 的 `strip_ech` 形同虚设**：剥离只发生在上游应答经过 AdGuard Home 时，而队列只截出站查询，应答根本不回来。现在 `dns.strip_ech` 打开时，队列把 `HTTPS` 与 `SVCB` 查询回答成空，客户端退回 A/AAAA 并给出明文 SNI；这类查询不计入「已拦截」统计。
+- **`stripECH` 漏掉 SVCB 记录**：原先只匹配 `*dns.HTTPS`，而上游可能回纯 `*dns.SVCB`（同一参数、不同类型）。两种都处理。
+- **NFQUEUE 在洪水下静默掉线**：`recvmsg` 返回 `ENOBUFS` 被判为致命错误，收包循环退出，队列从此无人应答（配 `--queue-bypass` 则静默放行）。现把 `ENOBUFS` 归入可恢复错误；同时给两个队列 socket 设 4 MiB 接收缓冲与 `NETLINK_NO_ENOBUFS`，从源头减少丢包（同一洪水下实测丢包从 56% 降到 0）。
+- **verdict 写超时会让队列彻底卡死**：`SetVerdict` 超过 `queueWriteTimeout` 时处理函数返回 1，收包循环退出，包留在队列里无人裁决，本机所有 DNS 查询一起超时且不自愈。现改为只丢该包继续收，并把写超时从 20 ms 提到 100 ms。
+- 同步上游修复：关停死锁（`access` 改原子指针）、端口被占用时 panic、查询日志分页 panic、老式重写规则的点号、`--check-config` 首次运行、反向代理下的缓存行为、客户端数据竞争、首次关停后不再自循环，以及 `upstream.Exchange` 增加 `context` 参数。
+
+### 依赖与工具链
+
+- **依赖对齐上游 `v1.1.0-b.1`**：38 个落后依赖全部升到该版本（`dnsproxy` v0.86.0、`quic-go` v0.65.0、OpenTelemetry 1.47/0.72、`x/crypto` 0.59、`x/net` 0.63、`x/sys` 0.50、`x/tools` 0.53、OpenAI 与 Anthropic 客户端等），`go` 指令升到 1.27.4，`Makefile` 的 `GOTOOLCHAIN` 同步。
+- `dnsproxy` 0.86 移除了 `fastip` 包，`FastestTimeout` 的默认值改为本地常量 1 秒，与上游一致。
+- 新增 `dns.strip_ech` 的 WebUI 开关（设置 → DNS 设置），对应接口字段 `strip_ech`，拨动即生效、无需重启。
+- 新增 `TestQuestionHost`、`TestBuildDNSDatagramChecksumLargePayload`、`TestDNSQueueHandlePacketVerdictError`，并扩充 `TestIsRecoverableQueueError` 覆盖 `ENOBUFS`。
 ## v2026-09-24
 
 ### 移除

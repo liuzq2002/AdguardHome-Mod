@@ -2,6 +2,7 @@ package dnsforward
 
 import (
 	"cmp"
+	"context"
 	"crypto/ecdsa"
 	"crypto/rand"
 	"crypto/rsa"
@@ -29,7 +30,6 @@ import (
 	"github.com/AdguardTeam/AdGuardHome/internal/aghtls"
 	"github.com/AdguardTeam/AdGuardHome/internal/client"
 	"github.com/AdguardTeam/AdGuardHome/internal/filtering"
-	"github.com/AdguardTeam/AdGuardHome/internal/filtering/hashprefix"
 	"github.com/AdguardTeam/dnsproxy/dnsproxytest"
 	"github.com/AdguardTeam/dnsproxy/proxy"
 	"github.com/AdguardTeam/dnsproxy/upstream"
@@ -277,7 +277,7 @@ func createGoogleATestMessage() *dns.Msg {
 func newGoogleUpstream() (u upstream.Upstream) {
 	return &dnsproxytest.Upstream{
 		OnAddress: func() (addr string) { return "google.upstream.example" },
-		OnExchange: func(req *dns.Msg) (resp *dns.Msg, err error) {
+		OnExchange: func(_ context.Context, req *dns.Msg) (resp *dns.Msg, err error) {
 			return cmp.Or(
 				aghtest.MatchedResponse(req, dns.TypeA, googleDomainName, "8.8.8.8"),
 				new(dns.Msg).SetRcode(req, dns.RcodeNameError),
@@ -539,7 +539,9 @@ func TestDoQServer(t *testing.T) {
 
 	// Send the test message.
 	req := createGoogleATestMessage()
-	res, err := u.Exchange(req)
+
+	ctx := testutil.ContextWithTimeout(t, testTimeout)
+	res, err := u.Exchange(ctx, req)
 	require.NoError(t, err)
 
 	assertGoogleAResponse(t, res)
@@ -549,10 +551,7 @@ func TestServerRace(t *testing.T) {
 	t.Skip("TODO(e.burkov): inspect the golibs/cache package for locks")
 
 	filterConf := &filtering.Config{
-		SafeBrowsingEnabled:   true,
-		SafeBrowsingCacheSize: 1000,
-		ParentalCacheSize:     1000,
-		CacheTime:             30,
+		CacheTime: 30,
 	}
 	forwardConf := ServerConfig{
 		UDPListenAddrs: []*net.UDPAddr{{}},
@@ -670,7 +669,7 @@ func TestServerCustomClientUpstream(t *testing.T) {
 	)
 
 	ups := aghtest.NewUpstream()
-	ups.OnExchange = func(req *dns.Msg) (resp *dns.Msg, err error) {
+	ups.OnExchange = func(_ context.Context, req *dns.Msg) (resp *dns.Msg, err error) {
 		upsCalledCounter.Add(1)
 
 		return cmp.Or(
@@ -1170,61 +1169,6 @@ func TestBlockedByHosts(t *testing.T) {
 	)
 }
 
-func TestBlockedBySafeBrowsing(t *testing.T) {
-	const (
-		hostname  = "wmconvirus.narod.ru"
-		cacheTime = 10 * time.Minute
-		cacheSize = 10000
-	)
-
-	sbChecker := hashprefix.New(&hashprefix.Config{
-		Logger:    testLogger,
-		CacheTime: cacheTime,
-		CacheSize: cacheSize,
-		Upstream:  aghtest.NewBlockUpstream(hostname, true),
-	})
-
-	ans4, _ := aghtest.HostToIPs(hostname)
-
-	filterConf := &filtering.Config{
-		BlockingMode:          filtering.BlockingModeDefault,
-		ProtectionEnabled:     true,
-		SafeBrowsingEnabled:   true,
-		SafeBrowsingChecker:   sbChecker,
-		SafeBrowsingBlockHost: ans4.String(),
-	}
-	forwardConf := ServerConfig{
-		UDPListenAddrs: []*net.UDPAddr{{}},
-		TCPListenAddrs: []*net.TCPAddr{{}},
-		TLSConf:        &TLSConfig{},
-		UpstreamMode:   UpstreamModeLoadBalance,
-		EDNSClientSubnet: &EDNSClientSubnet{
-			Enabled: false,
-		},
-		ClientsContainer: EmptyClientsContainer{},
-		ServePlainDNS:    true,
-	}
-	s := createTestServer(t, filterConf, forwardConf, testTLSManager)
-	startDeferStop(t, s)
-	addr := s.dnsProxy.Addr(proxy.ProtoUDP)
-
-	// SafeBrowsing blocking.
-	req := createTestMessage(hostname + ".")
-
-	reply, err := dns.Exchange(req, addr.String())
-	require.NoErrorf(t, err, "couldn't talk to server %s: %s", addr, err)
-	require.Lenf(
-		t,
-		reply.Answer,
-		1,
-		"dns server %s returned reply with wrong number of answers - %d",
-		addr,
-		len(reply.Answer),
-	)
-
-	assertResponse(t, reply, ans4)
-}
-
 func TestRewrite(t *testing.T) {
 	c := &filtering.Config{
 		Logger:               testLogger,
@@ -1275,7 +1219,7 @@ func TestRewrite(t *testing.T) {
 	}))
 
 	ups := aghtest.NewUpstream()
-	ups.OnExchange = func(req *dns.Msg) (resp *dns.Msg, err error) {
+	ups.OnExchange = func(_ context.Context, req *dns.Msg) (resp *dns.Msg, err error) {
 		return cmp.Or(
 			aghtest.MatchedResponse(req, dns.TypeA, "example.org", "4.3.2.1"),
 			new(dns.Msg).SetRcode(req, dns.RcodeNameError),

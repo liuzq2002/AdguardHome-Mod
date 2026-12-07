@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"strings"
 	"sync"
@@ -45,9 +46,15 @@ const (
 	// queueReadTimeout is the time the queue waits for the packets.
 	queueReadTimeout = 100 * time.Millisecond
 
+	// queueRecvBuf is the receive buffer of the queue socket.  The default is
+	// small enough to overflow under a flood, and an overflow is a lost
+	// packet, so it's raised to the size a busy queue actually needs.
+	queueRecvBuf = 4 << 20
+
 	// queueWriteTimeout is the time the queue waits to hand the packet over
-	// to the kernel.
-	queueWriteTimeout = 20 * time.Millisecond
+	// to the kernel.  A busy queue under a flood needs more than a few
+	// milliseconds to take a verdict, and a missed one is a lost packet.
+	queueWriteTimeout = 100 * time.Millisecond
 )
 
 // eventFDValue is the value written to the eventfds used as wakeup and queue
@@ -209,9 +216,41 @@ func signalQueueStopped(fd int) {
 	}
 }
 
-// isRecoverableQueueError reports whether err is a timeout or a temporary
-// netlink error, which must not stop the receive loop.
+// tuneQueue makes nf harder to overflow and makes an overflow non-fatal for the
+// socket, so that a flood costs the kernel a packet instead of the whole queue.
+// Both settings are best-effort: an older kernel that does not know them must
+// not keep the queue from running.  ctx and l must not be nil.
+func tuneQueue(ctx context.Context, l *slog.Logger, nf *nfqueue.Nfqueue) {
+	err := nf.Con.SetReadBuffer(queueRecvBuf)
+	if err != nil {
+		l.WarnContext(
+			ctx,
+			"setting the queue receive buffer",
+			"buffer_size",
+			queueRecvBuf,
+			slogutil.KeyError,
+			err,
+		)
+	}
+
+	err = nf.SetOption(netlink.NoENOBUFS, true)
+	if err != nil {
+		l.WarnContext(ctx, "setting no-enobufs on the queue", slogutil.KeyError, err)
+	}
+}
+
+// isRecoverableQueueError reports whether err is a timeout, a temporary
+// netlink error, or a receive buffer overflow, which must not stop the receive
+// loop.
+//
+// ENOBUFS is what a flood of packets produces: the kernel has no room for the
+// next one, so the call fails, but the socket stays valid and the loop must
+// keep receiving.  Treating it as fatal is what silently stopped the queue.
 func isRecoverableQueueError(err error) (ok bool) {
+	if errors.Is(err, unix.ENOBUFS) {
+		return true
+	}
+
 	opErr := &netlink.OpError{}
 
 	return errors.As(err, &opErr) && (opErr.Timeout() || opErr.Temporary())
@@ -244,6 +283,8 @@ func (f *Filter) dialQueue(ctx context.Context, stoppedFD int) (nf *nfqueue.Nfqu
 	if err != nil {
 		return nil, err
 	}
+
+	tuneQueue(ctx, f.logger, nf)
 
 	err = nf.RegisterWithErrorFunc(ctx, func(a nfqueue.Attribute) (ret int) {
 		ret = f.handlePacket(nf, a)
@@ -352,10 +393,10 @@ func (f *Filter) closeQueueLocked() {
 }
 
 // watchQueue waits for the kernel to drop the queue and re-registers it.  It
-// is event-driven: the netlink socket is added to an epoll instance that
-// reports the hang-up and the error events; the receive-loop stop eventfd is
-// watched as well, while cancellation writes to a separate wakeup eventfd.
-// It falls back to poll when epoll is unavailable.
+// watches three descriptors: the netlink socket of the queue, the receive-loop
+// stop eventfd, and a wakeup eventfd that cancellation writes to.  A blocking
+// poll is enough: there are three of them, and the wait fires only when the
+// queue is torn down, so there is no hot path to optimise.
 func (f *Filter) watchQueue(ctx context.Context, nf *nfqueue.Nfqueue, stoppedFD int) {
 	defer f.wg.Done()
 
@@ -377,35 +418,15 @@ func (f *Filter) watchQueue(ctx context.Context, nf *nfqueue.Nfqueue, stoppedFD 
 		_, _ = unix.Write(wakeFD, eventFDValue)
 	}()
 
-	epfd, epErr := unix.EpollCreate1(unix.EPOLL_CLOEXEC)
-	if epErr == nil {
-		epErr = unix.EpollCtl(epfd, unix.EPOLL_CTL_ADD, wakeFD, &unix.EpollEvent{
-			Events: unix.EPOLLIN,
-			Fd:     int32(wakeFD),
-		})
-	}
-	if epErr != nil {
-		if epfd >= 0 {
-			_ = unix.Close(epfd)
-		}
-
-		f.logger.DebugContext(ctx, "epoll is unavailable, using poll", slogutil.KeyError, epErr)
-		f.watchQueueLoop(ctx, nf, wakeFD, -1, stoppedFD)
-
-		return
-	}
-	defer unix.Close(epfd)
-
-	f.watchQueueLoop(ctx, nf, wakeFD, epfd, stoppedFD)
+	f.watchQueueLoop(ctx, nf, wakeFD, stoppedFD)
 }
 
 // watchQueueLoop re-registers the queue whenever the kernel socket is dropped
-// or the receive loop stops.  epfd is the epoll instance, or -1 to use poll.
+// or the receive loop stops.
 func (f *Filter) watchQueueLoop(
 	ctx context.Context,
 	nf *nfqueue.Nfqueue,
 	wakeFD int,
-	epfd int,
 	stoppedFD int,
 ) {
 	defer func() { closeQueueStoppedFD(stoppedFD) }()
@@ -418,7 +439,7 @@ func (f *Filter) watchQueueLoop(
 			return
 		}
 
-		if !waitQueueEvent(ctx, epfd, fd, wakeFD, stoppedFD) || ctx.Err() != nil {
+		if !waitQueueEvent(ctx, fd, wakeFD, stoppedFD) || ctx.Err() != nil {
 			return
 		}
 
@@ -441,57 +462,9 @@ func (f *Filter) watchQueueLoop(
 
 // waitQueueEvent blocks until fd, the netlink socket of the queue, is dropped
 // or the receive loop is stopped, or until ctx is canceled.  It returns true
-// if the queue is to be re-registered.  epfd is the epoll instance, or -1 to
-// use poll.
-func waitQueueEvent(ctx context.Context, epfd, fd, wakeFD, stoppedFD int) (ok bool) {
-	if epfd >= 0 {
-		event := &unix.EpollEvent{Events: unix.EPOLLERR | unix.EPOLLHUP, Fd: int32(fd)}
-		err := unix.EpollCtl(epfd, unix.EPOLL_CTL_ADD, fd, event)
-		if err != nil {
-			return false
-		}
-		defer func() { _ = unix.EpollCtl(epfd, unix.EPOLL_CTL_DEL, fd, nil) }()
-
-		stopEvent := &unix.EpollEvent{Events: unix.EPOLLIN, Fd: int32(stoppedFD)}
-		if stoppedFD >= 0 {
-			err = unix.EpollCtl(epfd, unix.EPOLL_CTL_ADD, stoppedFD, stopEvent)
-			if err != nil {
-				return false
-			}
-			defer func() {
-				_ = unix.EpollCtl(epfd, unix.EPOLL_CTL_DEL, stoppedFD, nil)
-			}()
-		}
-
-		// The hang-up and the error events are always reported, so there is
-		// no need to ask for them or for the readability of the socket.
-		var events [3]unix.EpollEvent
-		for {
-			n, waitErr := unix.EpollWait(epfd, events[:], -1)
-			err = waitErr
-			if err == unix.EINTR {
-				continue
-			}
-			if err != nil {
-				return false
-			}
-			if ctx.Err() != nil {
-				return false
-			}
-
-			for _, event := range events[:n] {
-				switch {
-				case int(event.Fd) == wakeFD:
-					return false
-				case stoppedFD >= 0 && int(event.Fd) == stoppedFD:
-					return event.Events&unix.EPOLLIN != 0
-				case int(event.Fd) == fd:
-					return event.Events&(unix.EPOLLERR|unix.EPOLLHUP) != 0
-				}
-			}
-		}
-	}
-
+// if the queue is to be re-registered.  A negative stoppedFD means that there
+// is no receive loop to wait for.
+func waitQueueEvent(ctx context.Context, fd, wakeFD, stoppedFD int) (ok bool) {
 	pfds := [3]unix.PollFd{{
 		Fd:     int32(fd),
 		Events: unix.POLLERR | unix.POLLHUP,

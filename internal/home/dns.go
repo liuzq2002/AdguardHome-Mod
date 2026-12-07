@@ -171,6 +171,10 @@ func syncSNIFilter(ctx context.Context, l *slog.Logger) {
 	globalContext.sniLock.Lock()
 	defer globalContext.sniLock.Unlock()
 
+	// The DNS queue answers the queries the operator's rules send to it, in
+	// any blocking mode, so it doesn't depend on the SNI filter being on.
+	syncDNSQueueLocked(ctx, l, globalContext.filters)
+
 	if !sniFilterActive() {
 		closeSNIFilterLocked(ctx, l)
 
@@ -229,12 +233,68 @@ func startSNIFilterLocked(
 	return nil
 }
 
+// syncDNSQueueLocked starts or stops the DNS queue according to the current
+// configuration.  globalContext.sniLock must be held.  l and dnsFilter must
+// not be nil.
+func syncDNSQueueLocked(
+	ctx context.Context,
+	l *slog.Logger,
+	dnsFilter *filtering.DNSFilter,
+) {
+	num := config.SNIFilter.DNSQueueNum
+	if num == 0 {
+		closeDNSQueueLocked(ctx, l)
+
+		return
+	}
+
+	if globalContext.dnsQueue != nil {
+		// A running queue keeps its number; changing it needs a restart.
+		return
+	}
+
+	queue := snifilter.NewDNSQueue(&snifilter.DNSQueueConfig{
+		Logger:    l.With(slogutil.KeyPrefix, "dnsqueue"),
+		Filter:    dnsFilter,
+		Responder: globalContext.dnsServer,
+		QueryLog:  globalContext.queryLog,
+		Stats:     globalContext.stats,
+		StripECH:  config.DNS.StripECH,
+		QueueNum:  num,
+	})
+
+	err := queue.Start(ctx)
+	if err != nil {
+		// The DNS blocking is optional, so a failure here leaves the rest of
+		// the server untouched.
+		l.ErrorContext(ctx, "starting the dns queue", slogutil.KeyError, err)
+
+		return
+	}
+
+	globalContext.dnsQueue = queue
+}
+
+// closeDNSQueueLocked stops the DNS queue, if it's running.
+// globalContext.sniLock must be held.  l must not be nil.
+func closeDNSQueueLocked(ctx context.Context, l *slog.Logger) {
+	if globalContext.dnsQueue == nil {
+		return
+	}
+
+	globalContext.dnsQueue.Shutdown()
+	globalContext.dnsQueue = nil
+
+	l.DebugContext(ctx, "dns queue is closed")
+}
+
 // closeSNIFilter stops the SNI filtering module, if it's running.  l must not
 // be nil.  It's safe to call it several times.
 func closeSNIFilter(ctx context.Context, l *slog.Logger) {
 	globalContext.sniLock.Lock()
 	defer globalContext.sniLock.Unlock()
 
+	closeDNSQueueLocked(ctx, l)
 	closeSNIFilterLocked(ctx, l)
 }
 

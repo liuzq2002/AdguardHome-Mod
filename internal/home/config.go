@@ -23,7 +23,6 @@ import (
 	"github.com/AdguardTeam/AdGuardHome/internal/querylog"
 	"github.com/AdguardTeam/AdGuardHome/internal/snifilter"
 	"github.com/AdguardTeam/AdGuardHome/internal/stats"
-	"github.com/AdguardTeam/dnsproxy/fastip"
 	"github.com/AdguardTeam/golibs/errors"
 	"github.com/AdguardTeam/golibs/logutil/slogutil"
 	"github.com/AdguardTeam/golibs/netutil"
@@ -40,6 +39,10 @@ const (
 	// userFilterDataDir is the name of the directory used to store users'
 	// FS-based rule lists.
 	userFilterDataDir = "userfilters"
+
+	// defaultFastestTimeout is the default timeout for proxy fastest upstream
+	// mode.
+	defaultFastestTimeout = 1 * time.Second
 )
 
 // osConfig contains OS-related configuration.
@@ -383,12 +386,6 @@ type statsConfig struct {
 	IgnoredEnabled bool `yaml:"ignored_enabled"`
 }
 
-// Default block host constants.
-const (
-	defaultSafeBrowsingBlockHost = "standard-block.dns.adguard.com"
-	defaultParentalBlockHost     = "family-block.dns.adguard.com"
-)
-
 // defaultSNIQueueNum is the default number of the NFQUEUE queue used to
 // inspect the TLS connections.  It must not be zero, as the zero queue is
 // often used by other software.
@@ -427,7 +424,7 @@ var config = &configuration{
 			RefuseAny:              true,
 			UpstreamMode:           dnsforward.UpstreamModeLoadBalance,
 			HandleDDR:              true,
-			FastestTimeout:         timeutil.Duration(fastip.DefaultPingWaitTimeout),
+			FastestTimeout:         timeutil.Duration(defaultFastestTimeout),
 
 			TrustedProxies: []netutil.Prefix{{
 				Prefix: netip.MustParsePrefix("127.0.0.0/8"),
@@ -439,6 +436,7 @@ var config = &configuration{
 			CacheOptimisticAnswerTTL: timeutil.Duration(30 * time.Second),
 			CacheOptimisticMaxAge:    timeutil.Duration(12 * time.Hour),
 			EnableDNSSEC:             true,
+			StripECH:                 true,
 
 			EDNSClientSubnet: &dnsforward.EDNSClientSubnet{
 				CustomIP:  netip.Addr{},
@@ -505,16 +503,8 @@ var config = &configuration{
 
 		RewritesEnabled: true,
 
-		ParentalEnabled:     false,
-		SafeBrowsingEnabled: false,
-
-		MaxHTTPSize:           rulelist.DefaultMaxRuleListSize,
-		SafeBrowsingCacheSize: 1 * 1024 * 1024,
-		ParentalCacheSize:     1 * 1024 * 1024,
-		CacheTime:             30,
-
-		ParentalBlockHost:     defaultParentalBlockHost,
-		SafeBrowsingBlockHost: defaultSafeBrowsingBlockHost,
+		MaxHTTPSize: rulelist.DefaultMaxRuleListSize,
+		CacheTime:   30,
 	},
 	Clients: &clientsConfig{
 		Sources: &clientSourcesConfig{
@@ -525,8 +515,10 @@ var config = &configuration{
 		},
 	},
 	SNIFilter: snifilter.Params{
-		QueueNum: defaultSNIQueueNum,
-		Ports:    []uint16{443, 8443},
+		QueueNum:    defaultSNIQueueNum,
+		DNSQueueNum: 0,
+		Ports:       []uint16{443, 8443},
+		HTTPPorts:   []uint16{80},
 	},
 	OSConfig:      &osConfig{},
 	SchemaVersion: configmigrate.LastSchemaVersion,
@@ -594,6 +586,7 @@ func parseConfig(ctx context.Context, l *slog.Logger, workDir, confPath string) 
 	// Do the upgrade if necessary.
 	config.fileData, err = readConfigFile(ctx, l, workDir, confPath)
 	if err != nil {
+		// Don't wrap the error, because it's informative enough as is.
 		return err
 	}
 
@@ -714,9 +707,11 @@ func validateConfig(ctx context.Context, l *slog.Logger, fileData []byte) (err e
 			tcpPort(config.TLS.PortDNSCrypt),
 		)
 
-		// TODO(e.burkov):  Consider adding a udpPort with the same value when
-		// we add support for HTTP/3 for web admin interface.
-		addPorts(udpPorts, udpPort(config.TLS.PortDNSOverQUIC))
+		addPorts(udpPorts, udpPort(config.TLS.PortDNSOverQUIC), udpPort(config.TLS.PortDNSCrypt))
+
+		if config.DNS.ServeHTTP3 {
+			addPorts(udpPorts, udpPort(config.TLS.PortHTTPS))
+		}
 	}
 
 	if err = tcpPorts.Validate(); err != nil {
