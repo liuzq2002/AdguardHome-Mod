@@ -559,6 +559,19 @@ func (f *Filter) handlePacket(nf verdictSetter, a nfqueue.Attribute) (ret int) {
 		// alive in the pool.
 		p.payload = nil
 		f.pktPool.Put(p)
+	case isUDPPacket(*a.Payload):
+		pkt := *a.Payload
+		p := f.pktPool.Get().(*packet)
+		if err := parseUDPPacketInto(pkt, p); err == nil && f.isQUICPort(p.dst.Port()) {
+			f.counters.inspected.Add(1)
+
+			if f.inspectQUIC(p).verdict == verdictDrop {
+				verdict = nfqueue.NfDrop
+			}
+		}
+
+		p.payload = nil
+		f.pktPool.Put(p)
 	}
 
 	if err := nf.SetVerdict(*a.PacketID, verdict); err != nil {

@@ -226,8 +226,8 @@ sni_filter:
   # config.prop 里，队列号从这里读）。外部脚本必须带 --queue-bypass，否则
   # AdGuardHome 没跑时 443 会卡住。
   #
-  # ports 与 http_ports 会被 AdGuardHome 用来做快速短路：只有目的端口在列表里的
-  # 包才会进入解析。
+  # ports 与 http_ports 会被 AdGuardHome 用来做快速短路：只有目的端口在列表
+  # 里的包才会进入解析。QUIC 复用这两份端口列表和同一个 NFQUEUE，不再另设端口。
   #
   # 「哪些进程要被接管」不再由这里配置：内核态用 iptables -m owner 判定，模块脚本
   # 通常对 root（AGH 自己）放行、对其它 UID 接管。旧配置里的 uids 键会被静默忽略。

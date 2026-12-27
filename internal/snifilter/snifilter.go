@@ -94,6 +94,9 @@ const (
 
 	// ipProtoTCP is the IP protocol number of TCP.
 	ipProtoTCP = 6
+
+	// ipProtoUDP is the IP protocol number of UDP.
+	ipProtoUDP = 17
 )
 
 // Protocol numbers of the IPv6 extension headers and of the protocols that
@@ -126,6 +129,7 @@ const (
 var (
 	errNotIPPacket  = errors.Error("not an ip packet")
 	errNotTCPPacket = errors.Error("not a tcp packet")
+	errNotUDPPacket = errors.Error("not a udp packet")
 )
 
 // Params is the configuration of the SNI filter read from the configuration
@@ -249,6 +253,13 @@ type Filter struct {
 
 	// platform is the platform-specific state of the filter.
 	platform
+
+	// quicMu protects quicProbes.
+	quicMu sync.Mutex
+
+	// quicProbes holds the CRYPTO segments of the QUIC Initial packets that
+	// didn't contain a complete ClientHello yet.  It's protected by quicMu.
+	quicProbes map[flowKey]*quicProbe
 }
 
 // flowKey uniquely identifies a TCP connection.
@@ -298,6 +309,29 @@ type pendingSeg struct {
 	seq uint32
 }
 
+// Limits of the QUIC CRYPTO probe buffer.  A ClientHello that hasn't arrived
+// completely within a few seconds won't be completed by the handshake anymore,
+// so keeping the partial bytes for longer only costs memory.
+const (
+	quicProbeMaxFlows = 512
+	quicProbeMaxBytes = 16384
+	quicProbeTTL      = 10 * time.Second
+)
+
+// quicProbe holds the CRYPTO segments of the QUIC Initial packets of one
+// connection whose ClientHello is not complete yet.
+type quicProbe struct {
+	// segs are the CRYPTO stream segments by their offset.
+	segs map[uint64][]byte
+
+	// exp is the time when the probe expires.
+	exp time.Time
+
+	// first is the time when the probe was created.  It's used to evict the
+	// oldest probe when the table is full.
+	first time.Time
+}
+
 // New returns a new SNI filter.  c must not be nil.
 func New(c *Config) (f *Filter, err error) {
 	err = c.Params.Validate()
@@ -307,13 +341,15 @@ func New(c *Config) (f *Filter, err error) {
 	}
 
 	f = &Filter{
-		logger:   c.Logger,
-		filter:   c.Filter,
-		flows:    map[flowKey]*flow{},
-		queryLog: c.QueryLog,
+		logger:    c.Logger,
+		filter:    c.Filter,
+		flows:     map[flowKey]*flow{},
+		queryLog:  c.QueryLog,
 		ports:     slices.Clone(c.Ports),
 		httpPorts: slices.Clone(c.HTTPPorts),
 		queueNum:  c.QueueNum,
+
+		quicProbes: map[flowKey]*quicProbe{},
 	}
 	f.pktPool.New = func() (v any) { return &packet{} }
 
@@ -402,6 +438,10 @@ func (f *Filter) Shutdown(ctx context.Context) {
 	f.mu.Lock()
 	f.clearLocked()
 	f.mu.Unlock()
+
+	f.quicMu.Lock()
+	f.quicProbes = map[flowKey]*quicProbe{}
+	f.quicMu.Unlock()
 }
 
 // packet is a parsed TCP packet.
@@ -432,6 +472,10 @@ type packet struct {
 	// IPv4 packet.  The rest of the handshake stays in the other fragments,
 	// which the filter cannot inspect.
 	fragmented bool
+
+	// isUDP is true if the packet is a UDP datagram.  In that case payload is
+	// the UDP payload, and the TCP-specific fields below are meaningless.
+	isUDP bool
 }
 
 // rstSegment describes a TCP RST segment to inject.
@@ -972,6 +1016,7 @@ func (f *Filter) expireFlows() {
 	defer f.mu.Unlock()
 
 	f.expireLocked(time.Now())
+	f.expireQUICProbes(time.Now())
 }
 
 // expireLocked removes the outdated connections.  The pass over the whole table
@@ -1004,6 +1049,232 @@ func (f *Filter) checkHost(host string) (res *filtering.Result) {
 	}
 
 	return &resVal
+}
+
+// isQUICPort reports whether port is one of the existing SNI/HTTP ports.  QUIC
+// reuses those port lists instead of keeping a separate QUIC port list.
+func (f *Filter) isQUICPort(port uint16) bool {
+	return slices.Contains(f.ports, port) || slices.Contains(f.httpPorts, port)
+}
+
+// inspectQUIC checks a UDP packet for a QUIC Initial packet and drops it if
+// the ClientHello SNI matches the filtering rules.
+func (f *Filter) inspectQUIC(p *packet) (res inspection) {
+	res.verdict = verdictAccept
+
+	if p == nil || !p.isUDP || p.truncated || p.fragmented {
+		return res
+	}
+
+	if !f.isQUICPort(p.dst.Port()) {
+		return res
+	}
+
+	// The handshake-phase packets are few.  Short-header packets are the
+	// common case after the connection is established, and they don't carry a
+	// ClientHello, so accept them without decrypting anything.
+	if initial, _ := quicDatagramKinds(p.payload); !initial {
+		return res
+	}
+
+	now := time.Now()
+	paused := !f.protectionActive(now)
+	key := flowKey{src: p.src, dst: p.dst}
+
+	sni, extra, segs, err := parseQUICInitialCryptoAll(p.payload)
+	names := quicCandidateNames(sni, extra)
+	switch {
+	case err == nil && len(names) > 0:
+		f.counters.sni.Add(1)
+		f.decideQUIC(p, names, paused, &res)
+		f.dropQUICProbe(key)
+
+		return res
+	case errors.Is(err, errQUICECH) && len(names) > 0:
+		// ECH hides the real server name.  Only the public outer name is
+		// visible, so it is used for explicit blocking only; the connection
+		// is allowed otherwise.
+		f.counters.sni.Add(1)
+		f.decideQUIC(p, names, paused, &res)
+		f.dropQUICProbe(key)
+
+		return res
+	}
+
+	if len(segs) == 0 {
+		return res
+	}
+
+	// The ClientHello may be split across several Initial packets, so keep
+	// the CRYPTO segments until it is complete or the probe expires.
+	assembled := f.addQUICProbe(key, segs, now)
+	if len(assembled) == 0 {
+		return res
+	}
+
+	sni, extra, err = sniCandidatesFromClientHello(assembled)
+	names = quicCandidateNames(sni, extra)
+	switch {
+	case err == nil && len(names) > 0:
+		f.counters.sni.Add(1)
+		f.decideQUIC(p, names, paused, &res)
+		f.dropQUICProbe(key)
+	case errors.Is(err, errQUICECH) && len(names) > 0:
+		f.counters.sni.Add(1)
+		f.decideQUIC(p, names, paused, &res)
+		f.dropQUICProbe(key)
+	case clientHelloComplete(assembled):
+		// A complete ClientHello without a usable server name (IP literal,
+		// ECH without an outer name, ...).  Nothing more will arrive.
+		f.dropQUICProbe(key)
+	}
+
+	return res
+}
+
+// quicCandidateNames returns the non-empty server names parsed from one QUIC
+// Initial packet.
+func quicCandidateNames(first string, extra []string) (names []string) {
+	if first != "" {
+		names = append(names, first)
+	}
+	for _, name := range extra {
+		if name != "" {
+			names = append(names, name)
+		}
+	}
+
+	return names
+}
+
+// decideQUIC checks the candidate server names of a QUIC connection against
+// the filtering rules, logs the connection, and sets the verdict when the
+// protection is active.  The names are already normalized by the SNI parser.
+func (f *Filter) decideQUIC(
+	p *packet,
+	names []string,
+	paused bool,
+	res *inspection,
+) {
+	var (
+		allowedName string
+		allowedRes  *filtering.Result
+	)
+
+	for _, name := range names {
+		if name == "" {
+			continue
+		}
+
+		r := f.checkHost(name)
+		if r.IsFiltered {
+			f.logConnection(p, name, r)
+			if !paused {
+				res.verdict = verdictDrop
+			}
+
+			return
+		}
+
+		if allowedRes == nil {
+			allowedName, allowedRes = name, r
+		}
+	}
+
+	if allowedRes != nil {
+		f.logConnection(p, allowedName, allowedRes)
+	}
+}
+
+// addQUICProbe merges segs into the probe of the connection and returns the
+// assembled contiguous ClientHello prefix.  The table and the individual
+// probes are bounded; older probes are evicted when the table is full.
+func (f *Filter) addQUICProbe(
+	key flowKey,
+	segs map[uint64][]byte,
+	now time.Time,
+) (assembled []byte) {
+	f.quicMu.Lock()
+	defer f.quicMu.Unlock()
+
+	if f.quicProbes == nil {
+		f.quicProbes = map[flowKey]*quicProbe{}
+	}
+
+	e := f.quicProbes[key]
+	if e == nil || now.After(e.exp) {
+		if len(f.quicProbes) >= quicProbeMaxFlows {
+			f.evictQUICProbeLocked(now)
+		}
+
+		e = &quicProbe{
+			segs:  map[uint64][]byte{},
+			exp:   now.Add(quicProbeTTL),
+			first: now,
+		}
+		f.quicProbes[key] = e
+	}
+
+	filtered := make(map[uint64][]byte, len(segs))
+	for off, seg := range segs {
+		if off > quicProbeMaxBytes || len(seg) > quicProbeMaxBytes {
+			continue
+		}
+
+		filtered[off] = seg
+	}
+
+	mergeCryptoSegs(e.segs, filtered)
+
+	return assembleCrypto(e.segs, cryptoMaxEnd(e.segs))
+}
+
+// dropQUICProbe removes the probe of the connection.
+func (f *Filter) dropQUICProbe(key flowKey) {
+	f.quicMu.Lock()
+	delete(f.quicProbes, key)
+	f.quicMu.Unlock()
+}
+
+// evictQUICProbeLocked removes the expired probes and, if the table is still
+// full, the oldest one.  f.quicMu must be locked.
+func (f *Filter) evictQUICProbeLocked(now time.Time) {
+	for k, e := range f.quicProbes {
+		if now.After(e.exp) {
+			delete(f.quicProbes, k)
+		}
+	}
+
+	if len(f.quicProbes) < quicProbeMaxFlows {
+		return
+	}
+
+	var (
+		oldest    flowKey
+		oldestAt  time.Time
+		hasOldest bool
+	)
+	for k, e := range f.quicProbes {
+		if !hasOldest || e.first.Before(oldestAt) {
+			oldest, oldestAt, hasOldest = k, e.first, true
+		}
+	}
+	if hasOldest {
+		delete(f.quicProbes, oldest)
+	}
+}
+
+// expireQUICProbes removes the probes whose ClientHello didn't arrive within
+// [quicProbeTTL].
+func (f *Filter) expireQUICProbes(now time.Time) {
+	f.quicMu.Lock()
+	defer f.quicMu.Unlock()
+
+	for k, e := range f.quicProbes {
+		if now.After(e.exp) {
+			delete(f.quicProbes, k)
+		}
+	}
 }
 
 // resetSegment returns the reset segment that must be sent to the client of the
@@ -1438,4 +1709,87 @@ func parseTCPPacketInto(b []byte, src, dst netip.Addr, p *packet) (err error) {
 	p.payload = b[headerLen:]
 
 	return nil
+}
+
+// parseUDPPacketInto parses a raw IPv4 or IPv6 UDP packet into p.  b must
+// contain the whole packet.  p must not be nil and is fully overwritten.
+func parseUDPPacketInto(b []byte, p *packet) (err error) {
+	*p = packet{}
+
+	proto, headerLen, hdrOK := upperLayer(b)
+	if !hdrOK {
+		return errNotIPPacket
+	}
+	if proto != ipProtoUDP {
+		return errNotUDPPacket
+	}
+
+	var (
+		src        netip.Addr
+		dst        netip.Addr
+		msgLen     int
+		fragmented bool
+	)
+
+	switch b[0] >> 4 {
+	case 4:
+		if len(b) < ipv4HeaderLen {
+			return errNotIPPacket
+		}
+
+		// Don't try to parse the fragments that don't contain the UDP header.
+		flags := binary.BigEndian.Uint16(b[6:8])
+		if flags&0x1fff != 0 {
+			return errNotUDPPacket
+		}
+
+		msgLen = int(binary.BigEndian.Uint16(b[2:4]))
+		fragmented = flags&0x2000 != 0
+		src = netip.AddrFrom4([4]byte(b[12:16]))
+		dst = netip.AddrFrom4([4]byte(b[16:20]))
+	case 6:
+		if len(b) < ipv6HeaderLen {
+			return errNotIPPacket
+		}
+
+		msgLen = ipv6HeaderLen + int(binary.BigEndian.Uint16(b[4:6]))
+		src = netip.AddrFrom16([16]byte(b[8:24]))
+		dst = netip.AddrFrom16([16]byte(b[24:40]))
+	default:
+		return errNotIPPacket
+	}
+
+	p.truncated = msgLen > len(b)
+	if p.truncated {
+		msgLen = len(b)
+	}
+	if headerLen > msgLen || msgLen-headerLen < 8 {
+		return errNotUDPPacket
+	}
+
+	udp := b[headerLen:msgLen]
+	end := int(binary.BigEndian.Uint16(udp[4:6]))
+	if end < 8 {
+		return errNotUDPPacket
+	}
+	if end > len(udp) {
+		p.truncated = true
+		end = len(udp)
+	}
+
+	p.src = netip.AddrPortFrom(src, binary.BigEndian.Uint16(udp[0:2]))
+	p.dst = netip.AddrPortFrom(dst, binary.BigEndian.Uint16(udp[2:4]))
+	p.payload = udp[8:end]
+	p.isUDP = true
+	p.fragmented = fragmented
+
+	return nil
+}
+
+// isUDPPacket reports whether b is a raw IP packet carrying UDP.  It is the
+// cheap gate that decides whether the packet has to be parsed as UDP.
+func isUDPPacket(b []byte) (ok bool) {
+	proto, _, hdrOK := upperLayer(b)
+
+	return hdrOK && proto == ipProtoUDP
 }

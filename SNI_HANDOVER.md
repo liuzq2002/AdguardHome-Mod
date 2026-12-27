@@ -96,19 +96,21 @@ SNI 过滤不是独立开关，只在 `filtering.blocking_mode: strong` 时启�
 AdGuard Home 不安装 iptables 规则，规则由 Magisk 模块脚本维护。当前设备脚本（20261010）大致做两件事：
 
 1. 在 `filter` 表建立 `AGH_SNI` 链并挂到 `OUTPUT`；
-2. 对配置端口中的 TCP 载荷包执行 `NFQUEUE --queue-num <queue_num> --queue-bypass`。
+2. 对配置端口中的 TCP 载荷包执行 `NFQUEUE --queue-num <queue_num> --queue-bypass`；
+3. 对 `sni_ports` 中复用自 `sni_filter.ports` 和 `http_ports` 的端口执行同样的 UDP NFQUEUE；没有单独的 QUIC 队列、端口或模式开关。
 
 脚本还会处理：
 
 - `-o lo -j RETURN`，排除 loopback；
 - 纯 ACK 不排队；
 - IPv4 和 IPv6 各一份规则；
-- 按配置拒绝 UDP/443，迫使 HTTP/3 回到 TCP TLS。
+- QUIC 固定走同一个 NFQUEUE，复用现有 `ports`/`http_ports` 端口列表。
 
 规则和 AGH 配置必须一致：
 
 - 规则里的 queue number 必须等于 YAML 的 `sni_filter.queue_num`；
 - 规则的端口集合必须覆盖 YAML 的 `sni_filter.ports`；
+- 模块的 `sni_ports` 必须覆盖 YAML 的 `ports` 与 `http_ports`；YAML 没开对应端口时，UDP 包会被排队后在核心侧直接放行；
 - 缺少 IPv6 规则时，IPv6 网站不会有 SNI 记录；
 - `--queue-bypass` 在队列实例不存在或没有 listener 时会把包直接放行，所以“没有断网”不等于“SNI 正常”。
 
@@ -251,13 +253,13 @@ SNI 条目先进入 querylog 内存 buffer，达到 `querylog.size_memory` 后�
 
 | 限制 | 影响 | 处理方式 |
 | --- | --- | --- |
-| QUIC/HTTP3 的 SNI 加密 | TCP SNI 过滤看不到 HTTP/3 | 规则拒绝 UDP/443，迫使回退 TCP；代价是牺牲 HTTP/3 |
+| QUIC/HTTP3 | QUIC 的 SNI 在加密的 Initial 包里 | 用 RFC 9001 初始密钥解 Initial、取 CRYPTO 帧里的 SNI，命中丢包；跨 Initial 的 ClientHello 短暂重组；v1/v2 和 coalesced 支持；解析失败/Non-Initial 放行，ECH 只按外层名显式拦截 |
 | ECH（Encrypted Client Hello） | SNI 不再明文可见 | 当前无解，只能依赖 DNS/代理侧策略 |
 | IPv4 分片 | 非首片没有 TCP 头，不能直接解析 | 非首片跳过；首片会解析并打 debug（“fragmented ClientHello, the SNI is likely missed”）。要彻底解决得靠上游重组或规则避免分片 |
 | IPv6 扩展头 | 已支持 hop-by-hop/routing/dest-opts/AH/首片，ESP、no-next-header、非首片放弃 | 之前带扩展头的包会被整包放行且无 SNI 记录，2026-10-18 起由 `upperLayer` 统一处理；闸门与解析共用同一个 walk |
 | 规则排除 SYN | flow 的起始序号只能乐观同步 | 若某连接第一个进入队列的段不是 ClientHello 开头，该连接不被跟踪（可被恶意 App 利用）。建议模块脚本**不要再排除 SYN**，让 `nextSeq` 从 SYN 的 seq+1 精确初始化 |
 | 按客户端规则 | 只看全局过滤规则，不看客户端 IP | SNI 层只能使用全局规则；客户端区分应在 DNS/代理层做 |
-| `drop_quic` 配置 | AGH 不负责安装这些规则 | 实际行为由 Magisk 模块脚本决定；不要以为改 YAML 就自动改 iptables。启动时会 warn 提示它不生效 |
+| `sni_ports`/`ports`/`http_ports` | AGH 不负责安装这些规则 | 实际行为由 Magisk 模块脚本决定；不要以为改 YAML 就自动改 iptables。QUIC 包必须由模块送进同一个队列，核心才会按现有端口列表嗅探 |
 | 进程（UID）过滤 | 已从 AGH 移除，改由内核态判定 | 模块脚本用 `iptables -m owner` 的 `--uid-owner 0 -j RETURN` 放行 AGH 自己，其余 UID 交给 REDIRECT/NFQUEUE；旧配置里的 `uids` 键被静默忽略 |
 | RST 注入 | 依赖 raw socket 和 `rp_filter` | 严格 `rp_filter` 下可能变成连接挂起而不是快速失败 |
 | 队列满 | `--queue-bypass` 不能救队列满 | 队列满会丢包并增加 `queue_dropped`，需要看第 6 列 |
