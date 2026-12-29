@@ -6,12 +6,10 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
-	"slices"
 	"sync"
 	"time"
 
 	"github.com/AdguardTeam/AdGuardHome/internal/arpdb"
-	"github.com/AdguardTeam/AdGuardHome/internal/filtering"
 	"github.com/AdguardTeam/AdGuardHome/internal/whois"
 	"github.com/AdguardTeam/dnsproxy/proxy"
 	"github.com/AdguardTeam/golibs/errors"
@@ -21,33 +19,6 @@ import (
 	"github.com/AdguardTeam/golibs/service"
 	"github.com/AdguardTeam/golibs/timeutil"
 )
-
-// allowedTags is the list of available client tags.
-var allowedTags = []string{
-	"device_audio",
-	"device_camera",
-	"device_gameconsole",
-	"device_laptop",
-	"device_nas", // Network-attached Storage
-	"device_other",
-	"device_pc",
-	"device_phone",
-	"device_printer",
-	"device_securityalarm",
-	"device_tablet",
-	"device_tv",
-
-	"os_android",
-	"os_ios",
-	"os_linux",
-	"os_macos",
-	"os_other",
-	"os_windows",
-
-	"user_admin",
-	"user_child",
-	"user_regular",
-}
 
 // HostsContainer is an interface for receiving updates to the system hosts
 // file.
@@ -111,12 +82,6 @@ type Storage struct {
 	// done is the shutdown signaling channel.
 	done chan struct{}
 
-	// allowedTags is a sorted list of all allowed tags.  It must not be
-	// modified after initialization.
-	//
-	// TODO(s.chzhen):  Use custom type.
-	allowedTags []string
-
 	// arpClientsUpdatePeriod defines how often [SourceARP] runtime client
 	// information is updated.  It must be greater than zero.
 	arpClientsUpdatePeriod time.Duration
@@ -124,9 +89,6 @@ type Storage struct {
 
 // NewStorage returns initialized client storage.  conf must not be nil.
 func NewStorage(ctx context.Context, conf *StorageConfig) (s *Storage, err error) {
-	tags := slices.Clone(allowedTags)
-	slices.Sort(tags)
-
 	s = &Storage{
 		logger:                 conf.Logger,
 		mu:                     &sync.Mutex{},
@@ -136,7 +98,6 @@ func NewStorage(ctx context.Context, conf *StorageConfig) (s *Storage, err error
 		etcHosts:               conf.EtcHosts,
 		arpDB:                  conf.ARPDB,
 		done:                   make(chan struct{}),
-		allowedTags:            tags,
 		arpClientsUpdatePeriod: conf.ARPClientsUpdatePeriod,
 	}
 
@@ -338,7 +299,7 @@ func (s *Storage) setWHOISInfo(ctx context.Context, ip netip.Addr, wi *whois.Inf
 func (s *Storage) Add(ctx context.Context, p *Persistent) (err error) {
 	defer func() { err = errors.Annotate(err, "adding client: %w") }()
 
-	err = p.validate(ctx, s.logger, s.allowedTags)
+	err = p.validate(ctx, s.logger)
 	if err != nil {
 		// Don't wrap the error since there is already an annotation deferred.
 		return err
@@ -550,7 +511,7 @@ func (s *Storage) RemoveByName(ctx context.Context, name string) (ok bool) {
 func (s *Storage) Update(ctx context.Context, name string, p *Persistent) (err error) {
 	defer func() { err = errors.Annotate(err, "updating client: %w") }()
 
-	err = p.validate(ctx, s.logger, s.allowedTags)
+	err = p.validate(ctx, s.logger)
 	if err != nil {
 		// Don't wrap the error since there is already an annotation deferred.
 		return err
@@ -617,12 +578,6 @@ func (s *Storage) RangeRuntime(f func(rc *Runtime) (cont bool)) {
 	s.runtimeIndex.rangeClients(f)
 }
 
-// AllowedTags returns the list of available client tags.  tags must not be
-// modified.
-func (s *Storage) AllowedTags() (tags []string) {
-	return s.allowedTags
-}
-
 // CustomUpstreamConfig implements the [dnsforward.ClientsContainer] interface
 // for *Storage
 func (s *Storage) CustomUpstreamConfig(
@@ -660,30 +615,4 @@ func (s *Storage) ClearUpstreamCache() {
 	defer s.mu.Unlock()
 
 	s.upstreamManager.clearUpstreamCache()
-}
-
-// ApplyClientFiltering retrieves persistent client information using the
-// ClientID or client IP address, and applies it to the filtering settings.
-// setts must not be nil.
-func (s *Storage) ApplyClientFiltering(id string, addr netip.Addr, setts *filtering.Settings) {
-	c, ok := s.index.findByClientID(ClientID(id))
-	if !ok {
-		c, ok = s.index.findByIP(addr)
-	}
-
-	if !ok {
-		s.logger.Debug("no client filtering settings found", "clientid", id, "addr", addr)
-
-		return
-	}
-
-	s.logger.Debug("applying custom client filtering settings", "client_name", c.Name)
-
-	setts.ClientName = c.Name
-	setts.ClientTags = slices.Clone(c.Tags)
-	if !c.UseOwnSettings {
-		return
-	}
-
-	setts.FilteringEnabled = c.FilteringEnabled
 }

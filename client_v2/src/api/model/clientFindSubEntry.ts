@@ -8,8 +8,6 @@ export interface ClientFindSubEntry {
     name?: string;
     /** IP, CIDR, MAC, or ClientID. */
     ids?: string[];
-    use_global_settings?: boolean;
-    filtering_enabled?: boolean;
     upstreams?: string[];
     whois_info?: WhoisInfo;
     /** Whether the client's IP is blocked or not. */

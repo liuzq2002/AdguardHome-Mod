@@ -60,9 +60,6 @@ type Persistent struct {
 	// Name of the persistent client.  Must not be empty.
 	Name string
 
-	// Tags is a list of client tags that categorize the client.
-	Tags []string
-
 	// Upstreams is a list of custom upstream DNS servers for the client.  If
 	// it's empty, the custom upstream cache is disabled, regardless of the
 	// value of UpstreamsCacheEnabled.
@@ -96,12 +93,6 @@ type Persistent struct {
 	// used.  If true, the list of Upstreams should not be empty.
 	UpstreamsCacheEnabled bool
 
-	// UseOwnSettings specifies whether custom filtering settings are used.
-	UseOwnSettings bool
-
-	// FilteringEnabled specifies whether filtering is enabled.
-	FilteringEnabled bool
-
 	// IgnoreQueryLog specifies whether the client requests are logged.
 	IgnoreQueryLog bool
 
@@ -110,8 +101,7 @@ type Persistent struct {
 }
 
 // validate returns an error if persistent client information contains errors.
-// allTags must be sorted.
-func (c *Persistent) validate(ctx context.Context, l *slog.Logger, allTags []string) (err error) {
+func (c *Persistent) validate(ctx context.Context, l *slog.Logger) (err error) {
 	switch {
 	case c.Name == "":
 		return errors.Error("empty name")
@@ -132,16 +122,6 @@ func (c *Persistent) validate(ctx context.Context, l *slog.Logger, allTags []str
 	if err != nil {
 		l.ErrorContext(ctx, "client: closing upstream config", slogutil.KeyError, err)
 	}
-
-	for _, t := range c.Tags {
-		_, ok := slices.BinarySearch(allTags, t)
-		if !ok {
-			return fmt.Errorf("invalid tag: %q", t)
-		}
-	}
-
-	// TODO(s.chzhen):  Move to the constructor.
-	slices.Sort(c.Tags)
 
 	return nil
 }
@@ -271,7 +251,6 @@ func (c *Persistent) ShallowClone() (clone *Persistent) {
 	clone = &Persistent{}
 	*clone = *c
 
-	clone.Tags = slices.Clone(c.Tags)
 	clone.Upstreams = slices.Clone(c.Upstreams)
 
 	clone.IPs = slices.Clone(c.IPs)

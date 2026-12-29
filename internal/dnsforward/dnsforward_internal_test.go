@@ -121,10 +121,6 @@ func startDeferStop(tb testing.TB, s *Server) {
 	})
 }
 
-// applyEmptyClientFiltering is a helper function for tests with
-// [filtering.Config] that does nothing.
-func applyEmptyClientFiltering(_ string, _ netip.Addr, _ *filtering.Settings) {}
-
 // createTestServer is a helper function that returns a properly initialized
 // *Server for use in tests, given the provided parameters.  It also populates
 // the filtering configuration with default parameters.
@@ -147,10 +143,6 @@ func createTestServer(
 		ID:   0,
 		Data: []byte(rules),
 	}}
-
-	if filterConf.ApplyClientFiltering == nil {
-		filterConf.ApplyClientFiltering = applyEmptyClientFiltering
-	}
 
 	f, err := filtering.New(filterConf, filters)
 	require.NoError(tb, err)
@@ -1045,12 +1037,11 @@ func TestBlockedCustomIP(t *testing.T) {
 	}}
 
 	f, err := filtering.New(&filtering.Config{
-		Logger:               testLogger,
-		ProtectionEnabled:    true,
-		ApplyClientFiltering: applyEmptyClientFiltering,
-		BlockingMode:         filtering.BlockingModeCustomIP,
-		BlockingIPv4:         netip.Addr{},
-		BlockingIPv6:         netip.Addr{},
+		Logger:            testLogger,
+		ProtectionEnabled: true,
+		BlockingMode:      filtering.BlockingModeCustomIP,
+		BlockingIPv4:      netip.Addr{},
+		BlockingIPv6:      netip.Addr{},
 	}, filters)
 	require.NoError(t, err)
 
@@ -1171,9 +1162,8 @@ func TestBlockedByHosts(t *testing.T) {
 
 func TestRewrite(t *testing.T) {
 	c := &filtering.Config{
-		Logger:               testLogger,
-		ApplyClientFiltering: applyEmptyClientFiltering,
-		BlockingMode:         filtering.BlockingModeDefault,
+		Logger:       testLogger,
+		BlockingMode: filtering.BlockingModeDefault,
 		Rewrites: []*filtering.LegacyRewrite{{
 			Domain:  "test.com",
 			Answer:  "1.2.3.4",
@@ -1329,10 +1319,9 @@ func TestPTRResponseFromHosts(t *testing.T) {
 	})
 
 	flt, err := filtering.New(&filtering.Config{
-		Logger:               testLogger,
-		ApplyClientFiltering: applyEmptyClientFiltering,
-		BlockingMode:         filtering.BlockingModeDefault,
-		EtcHosts:             hc,
+		Logger:       testLogger,
+		BlockingMode: filtering.BlockingModeDefault,
+		EtcHosts:     hc,
 	}, nil)
 	require.NoError(t, err)
 

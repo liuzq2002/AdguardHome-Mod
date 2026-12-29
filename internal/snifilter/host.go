@@ -33,8 +33,12 @@ var httpMethods = [][]byte{
 // isHTTPRequestPayload returns true if b may begin the head of an HTTP request.
 // It only compares the first bytes, so it is cheap enough for the packet gate.
 func isHTTPRequestPayload(b []byte) (ok bool) {
+	if len(b) == 0 {
+		return false
+	}
+
 	for _, m := range httpMethods {
-		if bytes.HasPrefix(b, m) {
+		if bytes.HasPrefix(b, m) || bytes.HasPrefix(m, b) {
 			return true
 		}
 	}

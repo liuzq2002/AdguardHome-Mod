@@ -6,7 +6,6 @@ export type UserRulesFormValues = {
 
 export type CheckFormValues = {
     hostname: string;
-    client: string;
     qtype: string;
 };
 

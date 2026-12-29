@@ -2,6 +2,7 @@ package filtering
 
 import (
 	"cmp"
+	"context"
 	"fmt"
 	"net/netip"
 	"testing"
@@ -544,4 +545,41 @@ func TestClientSettings(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, makeTester(tc, !tc.before))
 	}
+}
+
+// TestDNSFilter_CheckHostRulesCache verifies that global host-rule checks are
+// cached and that replacing the filtering engines invalidates the cache.
+func TestDNSFilter_CheckHostRulesCache(t *testing.T) {
+	filters := []Filter{{ID: 1, Data: []byte("||cache.test^")}}
+	d, setts := newForTest(t, nil, filters)
+	t.Cleanup(d.Close)
+
+	res, err := d.CheckHostRules("cache.test", dns.TypeA, setts)
+	require.NoError(t, err)
+	require.True(t, res.IsFiltered)
+
+	d.hostVerdictsMu.Lock()
+	firstVersion := d.hostVerdictsVersion
+	firstLen := len(d.hostVerdicts)
+	d.hostVerdictsMu.Unlock()
+	require.Equal(t, uint64(1), firstVersion)
+	require.Equal(t, 1, firstLen)
+
+	_, err = d.CheckHostRules("CACHE.TEST", dns.TypeA, setts)
+	require.NoError(t, err)
+
+	d.hostVerdictsMu.Lock()
+	require.Equal(t, firstLen, len(d.hostVerdicts))
+	d.hostVerdictsMu.Unlock()
+
+	err = d.initFiltering(context.Background(), nil, []Filter{{ID: 1, Data: []byte("||other.test^")}})
+	require.NoError(t, err)
+
+	res, err = d.CheckHostRules("cache.test", dns.TypeA, setts)
+	require.NoError(t, err)
+	require.False(t, res.IsFiltered)
+
+	d.hostVerdictsMu.Lock()
+	require.Greater(t, d.hostVerdictsVersion, firstVersion)
+	d.hostVerdictsMu.Unlock()
 }

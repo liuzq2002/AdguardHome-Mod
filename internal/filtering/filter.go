@@ -6,7 +6,6 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -703,12 +702,4 @@ func (d *DNSFilter) enableFiltersLocked(ctx context.Context, async bool) {
 	}
 
 	d.SetEnabled(d.conf.FilteringEnabled)
-}
-
-// ApplyAdditionalFiltering enhances the provided filtering settings with
-// client-specific configurations.
-func (d *DNSFilter) ApplyAdditionalFiltering(cliAddr netip.Addr, clientID string, setts *Settings) {
-	setts.ClientIP = cliAddr
-
-	d.applyClientFiltering(clientID, cliAddr, setts)
 }

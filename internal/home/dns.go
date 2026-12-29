@@ -211,6 +211,7 @@ func startSNIFilterLocked(
 		Logger:   l.With(slogutil.KeyPrefix, "snifilter"),
 		Filter:   dnsFilter,
 		QueryLog: globalContext.queryLog,
+		Stats:    globalContext.stats,
 		Params:   config.SNIFilter,
 	})
 	if err != nil {

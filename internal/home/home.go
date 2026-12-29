@@ -379,7 +379,6 @@ func initContextClients(
 		config.Clients.Persistent,
 		hc,
 		arpDB,
-		config.Filtering,
 		sigHdlr,
 		confModifier,
 		httpReg,

@@ -42,7 +42,6 @@ type DashboardState = {
     dnsVersion: string;
     clients: Client[];
     autoClients: AutoClient[];
-    supportedTags: string[];
     name: string;
     theme: string | undefined;
     checkUpdateFlag: boolean;
@@ -71,7 +70,6 @@ const initialState: DashboardState = {
     dnsVersion: '',
     clients: [],
     autoClients: [],
-    supportedTags: [],
     name: '',
     theme: undefined,
     checkUpdateFlag: false,
@@ -291,7 +289,6 @@ export const getClients = async () => {
         setState({
             clients: sortClients(data.clients || []),
             autoClients: sortClients(data.auto_clients || []),
-            supportedTags: data.supported_tags || [],
             processingClients: false,
             clientsInitialized: true,
         });

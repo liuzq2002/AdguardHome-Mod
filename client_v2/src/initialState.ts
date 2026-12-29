@@ -106,7 +106,6 @@ export type DashboardData = {
     dnsVersion: string;
     clients: Client[];
     autoClients: AutoClient[];
-    supportedTags: string[];
     name: string;
     theme: string | null;
     checkUpdateFlag: boolean;
@@ -300,7 +299,6 @@ export const initialState: RootState = {
         dnsVersion: '',
         clients: [],
         autoClients: [],
-        supportedTags: [],
         name: '',
         theme: undefined,
         checkUpdateFlag: false,

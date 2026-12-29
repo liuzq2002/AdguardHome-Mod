@@ -6,10 +6,7 @@ export interface Client {
     name?: string;
     /** IP, CIDR, MAC, or ClientID. */
     ids?: string[];
-    use_global_settings?: boolean;
-    filtering_enabled?: boolean;
     upstreams?: string[];
-    tags?: string[];
     /**
      * NOTE: If `ignore_querylog` is not set in HTTP API `GET /clients/add`
      * request then default value (false) will be used.

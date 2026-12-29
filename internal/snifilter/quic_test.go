@@ -215,9 +215,12 @@ func TestFilter_inspectQUIC(t *testing.T) {
 		payload: buildTestInitial(t, dcid, 0, buildTestClientHello("ads.example.com")),
 	}
 	require.Equal(t, verdictDrop, f.inspectQUIC(blocked).verdict)
+	// The verdict is stored in the shared flow table, so the next packet of
+	// the same flow is dropped without another Initial decryption.
+	require.Equal(t, verdictDrop, f.inspectQUIC(blocked).verdict)
 
 	allowed := &packet{
-		src:     src,
+		src:     netip.MustParseAddrPort("10.0.0.1:12346"),
 		dst:     dst,
 		isUDP:   true,
 		payload: buildTestInitial(t, dcid, 0, buildTestClientHello("allowed.example.com")),

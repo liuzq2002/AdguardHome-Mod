@@ -145,3 +145,29 @@ func (f *Filter) logTruncated(p *packet) {
 		"truncated_packets", n,
 	)
 }
+
+// Stats is the JSON representation of the SNI filter counters.
+type Stats struct {
+	Received      uint64 `json:"sni_pkts_received"`
+	Inspected     uint64 `json:"sni_pkts_inspected"`
+	Truncated     uint64 `json:"sni_truncated"`
+	NamesParsed   uint64 `json:"sni_names_parsed"`
+	QueryLogWrote uint64 `json:"sni_querylog_written"`
+	Resets        uint64 `json:"sni_resets_sent"`
+	VerdictErrors uint64 `json:"sni_verdict_errors"`
+}
+
+// Stats returns a snapshot of the packet counters.
+func (f *Filter) Stats() (s Stats) {
+	c := f.counters.snapshot()
+
+	return Stats{
+		Received:      c.received,
+		Inspected:     c.inspected,
+		Truncated:     c.truncated,
+		NamesParsed:   c.sni,
+		QueryLogWrote: c.logged,
+		Resets:        c.resets,
+		VerdictErrors: c.verdictErrors,
+	}
+}

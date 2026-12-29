@@ -4,8 +4,6 @@ import cn from 'clsx';
 import intl from 'panel/common/intl';
 import { addSuccessToast } from 'panel/stores/toasts';
 import { filteringState, checkHost, getFilteringStatus, setRules } from 'panel/stores/filtering';
-import { dashboardState, getClients } from 'panel/stores/dashboard';
-import { clientsState } from 'panel/stores/clients';
 import { rewritesState, getRewritesList } from 'panel/stores/rewrites';
 import { MODAL_TYPE } from 'panel/helpers/constants';
 import theme from 'panel/lib/theme';
@@ -32,14 +30,12 @@ export const UserRules = () => {
     const [userRulesValue, setUserRulesValue] = createSignal(filteringState.userRules || '');
 
     const [checkHostname, setCheckHostname] = createSignal('');
-    const [checkClient, setCheckClient] = createSignal('');
     const [checkQtype, setCheckQtype] = createSignal(DNS_RECORD_TYPE_OPTIONS[0].value);
 
     const isActionProcessing = createMemo(
         () =>
             filteringState.processingRules ||
             filteringState.processingCheck ||
-            clientsState.processingUpdating ||
             rewritesState.processingDelete ||
             rewritesState.processingUpdate,
     );
@@ -50,7 +46,6 @@ export const UserRules = () => {
     const isInitialLoading = createMemo(
         () =>
             !filteringState.filtersInitialized ||
-            !dashboardState.clientsInitialized ||
             !rewritesState.initialized,
     );
 
@@ -68,7 +63,6 @@ export const UserRules = () => {
     } = useUserRulesActions({
         checkResult: () => filteringState.check as CheckResultData,
         filteringEnabled: () => filteringState.enabled,
-        persistentClients: () => dashboardState.clients || [],
         rewritesList: () => rewritesState.list,
         lastSubmittedCheck,
         setIsResultVisible,
@@ -76,7 +70,6 @@ export const UserRules = () => {
 
     onMount(() => {
         getFilteringStatus();
-        getClients();
         getRewritesList();
     });
 
@@ -111,13 +104,11 @@ export const UserRules = () => {
     const onCheckSubmit = async () => {
         const payload = {
             name: checkHostname().trim(),
-            client: checkClient().trim() || undefined,
             qtype: checkQtype() || undefined,
         };
 
         setLastSubmittedCheck({
             hostname: payload.name,
-            client: payload.client || '',
             qtype: payload.qtype || '',
         });
 
@@ -161,10 +152,8 @@ export const UserRules = () => {
 
                             <CheckForm
                                 hostname={checkHostname()}
-                                client={checkClient()}
                                 qtype={checkQtype()}
                                 onHostnameChange={setCheckHostname}
-                                onClientChange={setCheckClient}
                                 onQtypeChange={setCheckQtype}
                                 handleSubmit={onCheckSubmit}
                                 processingCheck={filteringState.processingCheck}

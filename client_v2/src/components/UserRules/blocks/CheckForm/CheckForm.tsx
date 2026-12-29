@@ -12,10 +12,8 @@ import s from './CheckForm.module.pcss';
 
 type Props = {
     hostname: string;
-    client: string;
     qtype: string;
     onHostnameChange: (value: string) => void;
-    onClientChange: (value: string) => void;
     onQtypeChange: (value: string) => void;
     handleSubmit: () => void | Promise<void>;
     processingCheck: boolean;
@@ -48,10 +46,6 @@ export const CheckForm = (props: Props) => {
         setHostnameError(value ? undefined : intl.getMessage('form_error_required'));
     };
 
-    const handleClientChange = (e: Event) => {
-        props.onClientChange((e.target as HTMLInputElement).value);
-    };
-
     const handleQtypeChange = (option: { value: string } | null) => {
         const value = option?.value || '';
         props.onQtypeChange(value);
@@ -77,22 +71,6 @@ export const CheckForm = (props: Props) => {
                             props.onHostnameChange('');
                             setHostnameError(intl.getMessage('form_error_required'));
                         }}
-                        onCard
-                    />
-                </div>
-
-                <div class={s.formGroup}>
-                    <Input
-                        id="user-rules-client"
-                        data-testid="user-rules-check-client"
-                        type="text"
-                        size="medium"
-                        label={intl.getMessage('user_rules_check_client_label')}
-                        placeholder={intl.getMessage('user_rules_check_client_placeholder')}
-                        value={props.client}
-                        onChange={handleClientChange}
-                        isClearable
-                        onClear={() => props.onClientChange('')}
                         onCard
                     />
                 </div>

@@ -91,6 +91,8 @@ SNI 过滤不是独立开关，只在 `filtering.blocking_mode: strong` 时启�
 
 因此排查“完全没有 SNI”时，第一步必须确认当前拦截模式确实是强力模式，而不是默认模式。
 
+DNS 队列与 SNI/QUIC 队列都调用 `filtering.DNSFilter.CheckHostRules`。该入口有一层有界缓存：按域名、查询类型和开关状态复用 verdict，规则引擎替换时随 `rulesVersion` 整层失效，另有 10 分钟 TTL 兜底。这样 DNS 队列已经判过的域名可以被后续 SNI/QUIC 连接直接复用。
+
 ### 3.2 外部规则
 
 AdGuard Home 不安装 iptables 规则，规则由 Magisk 模块脚本维护。当前设备脚本（20261010）大致做两件事：
@@ -105,6 +107,7 @@ AdGuard Home 不安装 iptables 规则，规则由 Magisk 模块脚本维护。�
 - 纯 ACK 不排队；
 - IPv4 和 IPv6 各一份规则；
 - QUIC 固定走同一个 NFQUEUE，复用现有 `ports`/`http_ports` 端口列表。
+- QUIC 的 SNI 判决写回同一张 flow 表（与 TCP 以协议位区分），同一 5 元组的后续 Initial 重传直接复用判决：已放行流跳过解密，已阻断流直接丢弃；short header 仍走包头快速放行，不增加 flow 表加锁开销。
 
 规则和 AGH 配置必须一致：
 

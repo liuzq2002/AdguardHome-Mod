@@ -8,7 +8,6 @@ import {
     setRules,
     toggleFilterStatus,
     toggleBlocking,
-    toggleBlockingForClient,
     BLOCK_ACTIONS,
 } from 'panel/stores/filtering';
 import { updateRewrite, deleteRewrite, addRewrite, getRewritesList } from 'panel/stores/rewrites';
@@ -16,7 +15,6 @@ import { addSuccessToast, createUndoToast } from 'panel/stores/toasts';
 import { openModal } from 'panel/stores/modals';
 import { MODAL_TYPE, SPECIAL_FILTER_ID } from 'panel/helpers/constants';
 import { delay, splitByNewLine } from 'panel/helpers/helpers';
-import type { Client } from 'panel/initialState';
 
 import { findMatchedRewrite, getPrimaryRule } from './helpers';
 import {
@@ -37,7 +35,6 @@ const RECHECK_DELAY_MS = 500;
 type UseUserRulesActionsParams = {
     checkResult: () => CheckResultData | null;
     filteringEnabled: () => boolean;
-    persistentClients: () => Client[];
     rewritesList: () => any;
     lastSubmittedCheck: () => CheckFormValues | null;
     setIsResultVisible: (visible: boolean) => void;
@@ -80,7 +77,6 @@ export const useUserRulesActions = (
 
         await checkHost({
             name: lastCheck.hostname,
-            client: lastCheck.client || undefined,
             qtype: lastCheck.qtype || undefined,
         });
 
@@ -123,16 +119,13 @@ export const useUserRulesActions = (
 
         const primaryRule = getPrimaryRule(result);
         const matchedCustomRule =
-            !lastCheck.client &&
             primaryRule?.filter_list_id === SPECIAL_FILTER_ID.CUSTOM_FILTERING_RULES
                 ? primaryRule.text
                 : undefined;
 
         await runWithClosedResult(async () => {
             let ok: boolean | undefined;
-            if (lastCheck.client) {
-                ok = await toggleBlockingForClient(type, result.hostname, lastCheck.client);
-            } else if (matchedCustomRule) {
+            if (matchedCustomRule) {
                 ok = await toggleBlocking(
                     type,
                     result.hostname,

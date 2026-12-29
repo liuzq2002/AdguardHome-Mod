@@ -4,7 +4,6 @@ import (
 	"context"
 	"net"
 	"net/netip"
-	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -363,9 +362,6 @@ func TestStorage_Add(t *testing.T) {
 	const (
 		existingName     = "existing_name"
 		existingClientID = "existing_client_id"
-
-		allowedTag    = "user_admin"
-		notAllowedTag = "not_allowed_tag"
 	)
 
 	var (
@@ -384,15 +380,6 @@ func TestStorage_Add(t *testing.T) {
 
 	ctx := testutil.ContextWithTimeout(t, testTimeout)
 	s := newTestStorage(t, timeutil.SystemClock{})
-	tags := s.AllowedTags()
-	require.NotZero(t, len(tags))
-	require.True(t, slices.IsSorted(tags))
-
-	_, ok := slices.BinarySearch(tags, allowedTag)
-	require.True(t, ok)
-
-	_, ok = slices.BinarySearch(tags, notAllowedTag)
-	require.False(t, ok)
 
 	err := s.Add(ctx, existingClient)
 	require.NoError(t, err)
@@ -451,24 +438,6 @@ func TestStorage_Add(t *testing.T) {
 		},
 		wantErrMsg: `adding client: another client "existing_name" ` +
 			`uses the same ClientID "existing_client_id"`,
-	}, {
-		name: "not_allowed_tag",
-		cli: &client.Persistent{
-			Name: "not_allowed_tag",
-			Tags: []string{notAllowedTag},
-			IPs:  []netip.Addr{netip.MustParseAddr("4.4.4.4")},
-			UID:  client.MustNewUID(),
-		},
-		wantErrMsg: `adding client: invalid tag: "not_allowed_tag"`,
-	}, {
-		name: "allowed_tag",
-		cli: &client.Persistent{
-			Name: "allowed_tag",
-			Tags: []string{allowedTag},
-			IPs:  []netip.Addr{netip.MustParseAddr("5.5.5.5")},
-			UID:  client.MustNewUID(),
-		},
-		wantErrMsg: "",
 	}, {
 		name: "",
 		cli: &client.Persistent{

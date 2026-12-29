@@ -450,12 +450,44 @@ func (f *Filter) watchQueueLoop(
 		)
 
 		oldStoppedFD := stoppedFD
-		nf, stoppedFD, err = f.reopenQueue(ctx)
-		closeQueueStoppedFD(oldStoppedFD)
-		if err != nil {
-			f.logger.ErrorContext(ctx, "re-registering the nfqueue", slogutil.KeyError, err)
+		stoppedFD = -1
 
-			return
+		const (
+			initialBackoff = time.Second
+			maxBackoff     = 30 * time.Second
+		)
+		backoff := initialBackoff
+		for {
+			newNF, newStoppedFD, reopenErr := f.reopenQueue(ctx)
+			closeQueueStoppedFD(oldStoppedFD)
+			oldStoppedFD = -1
+
+			if reopenErr == nil {
+				nf = newNF
+				stoppedFD = newStoppedFD
+
+				break
+			}
+
+			f.logger.ErrorContext(
+				ctx,
+				"re-registering the nfqueue",
+				"retry_after",
+				backoff,
+				slogutil.KeyError,
+				reopenErr,
+			)
+
+			timer := time.NewTimer(backoff)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+
+				return
+			case <-timer.C:
+			}
+
+			backoff = min(backoff*2, maxBackoff)
 		}
 	}
 }
@@ -770,7 +802,13 @@ func appendTCPHeader(b []byte, seg *rstSegment, src, dst []byte, ipv6 bool) []by
 	}
 	cs.add(header)
 
-	binary.BigEndian.PutUint16(header[16:18], cs.value())
+	sum := cs.value()
+	if sum == 0 {
+		// A zero TCP checksum is invalid; the receiver would discard the
+		// reset, so use the one's-complement representation of zero.
+		sum = 0xffff
+	}
+	binary.BigEndian.PutUint16(header[16:18], sum)
 
 	return b
 }

@@ -40,10 +40,6 @@ import (
 //
 // TODO(s.chzhen):  Move to the client package.
 type Settings struct {
-	ClientName string
-	ClientIP   netip.Addr
-	ClientTags []string
-
 	ProtectionEnabled bool
 	FilteringEnabled  bool
 }
@@ -64,11 +60,6 @@ type Config struct {
 
 	// BlockingIPv6 is the IP address to be returned for a blocked AAAA request.
 	BlockingIPv6 netip.Addr `yaml:"blocking_ipv6"`
-
-	// ApplyClientFiltering retrieves persistent client information using the
-	// ClientID or client IP address, and applies it to the filtering settings.
-	// It must not be nil.
-	ApplyClientFiltering func(clientID string, cliAddr netip.Addr, setts *Settings) `yaml:"-"`
 
 	// EtcHosts is a container of IP-hostname pairs taken from the operating
 	// system configuration files (e.g. /etc/hosts).
@@ -207,14 +198,22 @@ type DNSFilter struct {
 	rulesStorageAllow    *filterlist.RuleStorage
 	filteringEngineAllow *urlfilter.DNSEngine
 
-	// applyClientFiltering retrieves persistent client information using the
-	// ClientID or client IP address, and applies it to the filtering settings.
-	//
-	// TODO(s.chzhen):  Consider finding a better approach while taking an
-	// import cycle into account.
-	applyClientFiltering func(clientID string, cliAddr netip.Addr, setts *Settings)
-
 	engineLock sync.RWMutex
+
+	// rulesVersion is incremented whenever the filtering engines are replaced.
+	// The host-verdict cache uses it to discard results from older rules.
+	rulesVersion atomic.Uint64
+
+	// hostVerdicts is the shared cache for the rule-only host checks used by
+	// the DNS queue and the SNI/QUIC queues.  It's protected by
+	// hostVerdictsMu.
+	hostVerdictsMu sync.Mutex
+
+	// hostVerdictsVersion is the rulesVersion the current cache belongs to.
+	hostVerdictsVersion uint64
+
+	// hostVerdicts caches CheckHostRules results.
+	hostVerdicts map[hostVerdictKey]hostVerdict
 
 	// confMu protects conf.
 	confMu *sync.RWMutex
@@ -417,7 +416,72 @@ func (r Reason) Matched() bool {
 
 // CheckHostRules tries to match the host against filtering rules only.
 func (d *DNSFilter) CheckHostRules(host string, rrtype uint16, setts *Settings) (Result, error) {
-	return d.matchHost(strings.ToLower(host), rrtype, setts)
+	host = strings.ToLower(host)
+
+	key := hostVerdictKey{
+		host:              host,
+		rrtype:            rrtype,
+		filteringEnabled:  setts.FilteringEnabled,
+		protectionEnabled: setts.ProtectionEnabled,
+	}
+
+	version := d.rulesVersion.Load()
+	now := time.Now()
+
+	d.hostVerdictsMu.Lock()
+	if d.hostVerdictsVersion != version {
+		d.hostVerdicts = make(map[hostVerdictKey]hostVerdict)
+		d.hostVerdictsVersion = version
+	}
+	if entry, ok := d.hostVerdicts[key]; ok && now.Before(entry.expires) {
+		d.hostVerdictsMu.Unlock()
+
+		return entry.result, nil
+	}
+	d.hostVerdictsMu.Unlock()
+
+	res, err := d.matchHost(host, rrtype, setts)
+	if err != nil {
+		return Result{}, err
+	}
+
+	d.hostVerdictsMu.Lock()
+	if d.hostVerdictsVersion == version {
+		if d.hostVerdicts == nil || len(d.hostVerdicts) >= hostVerdictCacheMax {
+			d.hostVerdicts = make(map[hostVerdictKey]hostVerdict)
+		}
+		d.hostVerdicts[key] = hostVerdict{
+			result:  res,
+			expires: now.Add(hostVerdictTTL),
+		}
+	}
+	d.hostVerdictsMu.Unlock()
+
+	return res, nil
+}
+
+const (
+	// hostVerdictCacheMax is the maximum number of the cached host rule
+	// results.  When it's exceeded, the cache is cleared at once.
+	hostVerdictCacheMax = 4096
+
+	// hostVerdictTTL is the time a host rule result stays in the cache.  Rule
+	// updates also clear the cache via rulesVersion.
+	hostVerdictTTL = 10 * time.Minute
+)
+
+// hostVerdictKey is the key of a cached rule-only host check.
+type hostVerdictKey struct {
+	host              string
+	rrtype            uint16
+	filteringEnabled  bool
+	protectionEnabled bool
+}
+
+// hostVerdict is a cached rule-only host check result.
+type hostVerdict struct {
+	result  Result
+	expires time.Time
 }
 
 // CheckHost tries to match the host against the filtering rules.
@@ -638,6 +702,8 @@ func (d *DNSFilter) initFiltering(ctx context.Context, allowFilters, blockFilter
 		d.filteringEngineAllow = filteringEngineAllow
 	}()
 
+	d.rulesVersion.Add(1)
+
 	// Make sure that the OS reclaims memory as soon as possible.
 	debug.FreeOSMemory()
 
@@ -761,13 +827,9 @@ func (d *DNSFilter) matchHost(
 
 	ctx := context.TODO()
 
-	// TODO(f.setrakov): Reuse client tags and identifiers.
 	ufReq := &urlfilter.DNSRequest{
-		Hostname:          host,
-		ClientTags:        container.NewSortedSliceSet(setts.ClientTags...),
-		ClientIP:          setts.ClientIP,
-		ClientIdentifiers: container.NewSortedSliceSet(setts.ClientName),
-		DNSType:           rrtype,
+		Hostname: host,
+		DNSType:  rrtype,
 	}
 
 	d.engineLock.RLock()
@@ -839,11 +901,10 @@ func New(c *Config, blockFilters []Filter) (d *DNSFilter, err error) {
 	d = &DNSFilter{
 		logger: c.Logger,
 		// #nosec G115 -- The Unix epoch time is highly unlikely to be negative.
-		idGen:                  newIDGenerator(uint64(time.Now().Unix()), c.Logger),
-		bufPool:                syncutil.NewSlicePool[byte](rulelist.DefaultRuleBufSize),
-		refreshLock:            &sync.Mutex{},
-		applyClientFiltering: c.ApplyClientFiltering,
-		confMu:               &sync.RWMutex{},
+		idGen:       newIDGenerator(uint64(time.Now().Unix()), c.Logger),
+		bufPool:     syncutil.NewSlicePool[byte](rulelist.DefaultRuleBufSize),
+		refreshLock: &sync.Mutex{},
+		confMu:      &sync.RWMutex{},
 	}
 
 	err = d.validateSafeFSPatterns(c.SafeFSPatterns)
@@ -856,7 +917,7 @@ func New(c *Config, blockFilters []Filter) (d *DNSFilter, err error) {
 		check: d.matchSysHosts,
 		name:  "hosts container",
 	}, {
-		check: d.matchHost,
+		check: d.CheckHostRules,
 		name:  "filtering",
 	}}
 
@@ -972,4 +1033,3 @@ func (d *DNSFilter) periodicallyRefreshFilters(ivl time.Duration) (nextIvl time.
 
 	return ivl
 }
-

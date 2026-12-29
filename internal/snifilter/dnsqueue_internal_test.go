@@ -439,7 +439,7 @@ func TestNodataResponseTCP(t *testing.T) {
 	require.GreaterOrEqual(t, len(payload)-dnsTCPLenPrefix, msgLen)
 
 	msg := &dns.Msg{}
-	require.NoError(t, msg.Unpack(payload[dnsTCPLenPrefix : dnsTCPLenPrefix+msgLen]))
+	require.NoError(t, msg.Unpack(payload[dnsTCPLenPrefix:dnsTCPLenPrefix+msgLen]))
 	assert.True(t, msg.Response)
 	assert.Equal(t, dns.RcodeSuccess, msg.Rcode)
 	assert.Empty(t, msg.Answer)
@@ -451,6 +451,7 @@ func TestNodataResponseTCP(t *testing.T) {
 	assert.Equal(t, testClientACK, binary.BigEndian.Uint32(tcp[4:8]))
 	assert.Equal(t, seq+queryPayloadLen, binary.BigEndian.Uint32(tcp[8:12]))
 }
+
 // TestBuildDNSDatagramChecksumLargePayload checks the pseudo header of a
 // datagram whose payload does not fit into the low byte of the length, which is
 // the case for any blocked response with a full authority section.
@@ -569,4 +570,18 @@ func TestDNSQueueHandlePacketVerdictError(t *testing.T) {
 	// packets would pile up unanswered and every query would time out.
 	assert.Zero(t, q.handlePacket(setter, attr))
 	assert.Equal(t, 1, setter.calls)
+}
+
+// TestParseDNSQueryTCP6_shortSegment checks that a tiny TCP segment length
+// doesn't panic while reading the TCP header.
+func TestParseDNSQueryTCP6_shortSegment(t *testing.T) {
+	t.Parallel()
+
+	pkt := make([]byte, dnsIPv6HeaderLen+tcpHeaderLen)
+	pkt[0] = 0x60
+	binary.BigEndian.PutUint16(pkt[4:6], 4)
+	pkt[6] = unix.IPPROTO_TCP
+
+	_, ok := parseDNSQueryTCP6(pkt, netip.MustParseAddr("2001:db8::1"), netip.MustParseAddr("2001:db8::2"))
+	require.False(t, ok)
 }

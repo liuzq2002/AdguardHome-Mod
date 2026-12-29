@@ -159,7 +159,7 @@ func parseDNSQueryTCP6(pkt []byte, src, dst netip.Addr) (q *dnsQuery, ok bool) {
 	}
 
 	segLen := int(binary.BigEndian.Uint16(pkt[4:6]))
-	if segLen == 0 || len(pkt) < dnsIPv6HeaderLen+segLen {
+	if segLen < tcpHeaderLen || len(pkt) < dnsIPv6HeaderLen+segLen {
 		// No payload, or the kernel copied less than the whole segment, which
 		// makes the message length prefix unreliable.
 		return nil, false

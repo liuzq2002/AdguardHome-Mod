@@ -5,7 +5,6 @@ import (
 
 	"github.com/AdguardTeam/AdGuardHome/internal/agh"
 	"github.com/AdguardTeam/AdGuardHome/internal/aghhttp"
-	"github.com/AdguardTeam/AdGuardHome/internal/filtering"
 	"github.com/AdguardTeam/golibs/testutil"
 	"github.com/stretchr/testify/require"
 )
@@ -24,9 +23,6 @@ func newClientsContainer(tb testing.TB) (c *clientsContainer) {
 		nil,
 		nil,
 		nil,
-		&filtering.Config{
-			Logger: testLogger,
-		},
 		newSignalHandler(testLogger, nil, nil),
 		agh.EmptyConfigModifier{},
 		aghhttp.EmptyRegistrar{},

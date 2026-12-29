@@ -10,6 +10,7 @@ import (
 
 	"github.com/AdguardTeam/AdGuardHome/internal/filtering"
 	"github.com/AdguardTeam/AdGuardHome/internal/querylog"
+	"github.com/AdguardTeam/AdGuardHome/internal/stats"
 	"github.com/AdguardTeam/golibs/logutil/slogutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -682,4 +683,77 @@ func tcpSegmentBytes(
 	seg = append(seg, tcpHeaderLen/4<<4, flags, 0, 0, 0, 0, 0, 0)
 
 	return append(seg, payload...)
+}
+
+// TestFilter_needsInspect_partialPrefix checks that a first packet carrying
+// only a prefix of the TLS or HTTP header still opens a flow.  Otherwise a
+// client could split the header across packets and bypass inspection.
+func TestFilter_needsInspect_partialPrefix(t *testing.T) {
+	t.Parallel()
+
+	f := newTestFilter(t, &testQueryLog{})
+	f.httpPorts = []uint16{80}
+
+	src := netip.MustParseAddrPort("10.0.0.1:12345")
+	tlsDst := netip.MustParseAddrPort("192.0.2.1:443")
+	httpDst := netip.MustParseAddrPort("192.0.2.1:80")
+
+	for _, payload := range [][]byte{{0x16}, {0x16, 0x03}, {0x16, 0x03, 0x01}} {
+		pkt := tcpPacket4(src, tlsDst, 1, 0, tcpFlagACK, payload)
+		require.True(t, f.needsInspect(pkt), "TLS payload %x", payload)
+	}
+
+	for _, payload := range [][]byte{[]byte("G"), []byte("GE"), []byte("GET")} {
+		pkt := tcpPacket4(src, httpDst, 1, 0, tcpFlagACK, payload)
+		require.True(t, f.needsInspect(pkt), "HTTP payload %q", payload)
+	}
+}
+
+// testStats is a minimal [stats.Interface] implementation for the tests.
+type testStats struct {
+	entries []*stats.Entry
+}
+
+func (s *testStats) Start()                                             {}
+func (s *testStats) Close() error                                       { return nil }
+func (s *testStats) Update(e *stats.Entry)                              { s.entries = append(s.entries, e) }
+func (s *testStats) TopClientsIP(_ uint) (ips []netip.Addr)             { return nil }
+func (s *testStats) WriteDiskConfig(_ *stats.Config)                    {}
+func (s *testStats) ShouldCount(_ string, _, _ uint16, _ []string) bool { return true }
+
+func TestFilter_logConnection_stats(t *testing.T) {
+	t.Parallel()
+
+	filter, err := filtering.New(&filtering.Config{
+		Logger:            slogutil.NewDiscardLogger(),
+		ProtectionEnabled: true,
+	}, []filtering.Filter{{
+		ID:   1,
+		Data: []byte("||blocked.test^"),
+	}})
+	require.NoError(t, err)
+	filter.SetEnabled(true)
+
+	st := &testStats{}
+	f := &Filter{
+		logger: slogutil.NewDiscardLogger(),
+		filter: filter,
+		stats:  st,
+		flows:  map[flowKey]*flow{},
+	}
+
+	p := &packet{
+		src: netip.MustParseAddrPort("127.0.0.1:12345"),
+		dst: netip.MustParseAddrPort("192.0.2.1:443"),
+	}
+
+	f.logConnection(p, "blocked.test", f.checkHost("blocked.test"))
+	f.logConnection(p, "allowed.test", f.checkHost("allowed.test"))
+
+	require.Len(t, st.entries, 2)
+	assert.Equal(t, "blocked.test", st.entries[0].Domain)
+	assert.Equal(t, "127.0.0.1", st.entries[0].Client)
+	assert.Equal(t, stats.RFiltered, st.entries[0].Result)
+	assert.Equal(t, "allowed.test", st.entries[1].Domain)
+	assert.Equal(t, stats.RNotFiltered, st.entries[1].Result)
 }

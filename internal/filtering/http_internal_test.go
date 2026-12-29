@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -151,52 +150,36 @@ func TestDNSFilter_handleFilteringSetURL(t *testing.T) {
 }
 func TestDNSFilter_HandleCheckHost(t *testing.T) {
 	const (
-		cliName = "client_name"
-		cliID   = "client_id"
-
 		notFilteredHost = "not.filterd.example"
 		allowedHost     = "allowed.example"
 		blockedHost     = "blocked.example"
-		cliHost         = "client.example"
 		qTypeHost       = "qtype.example"
-		cliQTypeHost    = "cli.qtype.example"
 
-		target          = "/control/check_host"
-		hostFmt         = target + "?name=%s"
-		hostCliFmt      = hostFmt + "&client=%s"
-		hostQTypeFmt    = hostFmt + "&qtype=%s"
-		hostCliQTypeFmt = hostCliFmt + "&qtype=%s"
+		target       = "/control/check_host"
+		hostFmt      = target + "?name=%s"
+		hostQTypeFmt = hostFmt + "&qtype=%s"
 
-		allowedRuleFmt         = "@@||%s^"
-		blockedRuleFmt         = "||%s^"
-		blockedRuleCliFmt      = blockedRuleFmt + "$client=%s"
-		blockedRuleQTypeFmt    = blockedRuleFmt + "$dnstype=%s"
-		blockedRuleCliQTypeFmt = blockedRuleCliFmt + ",dnstype=%s"
+		allowedRuleFmt      = "@@||%s^"
+		blockedRuleFmt      = "||%s^"
+		blockedRuleQTypeFmt = blockedRuleFmt + "$dnstype=%s"
 	)
 
 	var (
-		allowedRule            = fmt.Sprintf(allowedRuleFmt, allowedHost)
-		blockedRule            = fmt.Sprintf(blockedRuleFmt, blockedHost)
-		blockedClientRule      = fmt.Sprintf(blockedRuleCliFmt, cliHost, cliName)
-		blockedQTypeRule       = fmt.Sprintf(blockedRuleQTypeFmt, qTypeHost, "CNAME")
-		blockedClientQTypeRule = fmt.Sprintf(blockedRuleCliQTypeFmt, cliQTypeHost, cliName, "CNAME")
+		allowedRule      = fmt.Sprintf(allowedRuleFmt, allowedHost)
+		blockedRule      = fmt.Sprintf(blockedRuleFmt, blockedHost)
+		blockedQTypeRule = fmt.Sprintf(blockedRuleQTypeFmt, qTypeHost, "CNAME")
 
-		notFilteredURL        = fmt.Sprintf(hostFmt, notFilteredHost)
-		allowedURL            = fmt.Sprintf(hostFmt, allowedHost)
-		blockedURL            = fmt.Sprintf(hostFmt, blockedHost)
-		blockedClientURL      = fmt.Sprintf(hostCliFmt, cliHost, cliID)
-		allowedQTypeURL       = fmt.Sprintf(hostQTypeFmt, qTypeHost, "AAAA")
-		blockedQTypeURL       = fmt.Sprintf(hostQTypeFmt, qTypeHost, "CNAME")
-		allowedClientQTypeURL = fmt.Sprintf(hostCliQTypeFmt, cliQTypeHost, cliID, "AAAA")
-		blockedClientQTypeURL = fmt.Sprintf(hostCliQTypeFmt, cliQTypeHost, cliID, "CNAME")
+		notFilteredURL  = fmt.Sprintf(hostFmt, notFilteredHost)
+		allowedURL      = fmt.Sprintf(hostFmt, allowedHost)
+		blockedURL      = fmt.Sprintf(hostFmt, blockedHost)
+		allowedQTypeURL = fmt.Sprintf(hostQTypeFmt, qTypeHost, "AAAA")
+		blockedQTypeURL = fmt.Sprintf(hostQTypeFmt, qTypeHost, "CNAME")
 	)
 
 	rules := []string{
 		allowedRule,
 		blockedRule,
-		blockedClientRule,
 		blockedQTypeRule,
-		blockedClientQTypeRule,
 	}
 	rulesData := strings.Join(rules, "\n")
 
@@ -204,15 +187,8 @@ func TestDNSFilter_HandleCheckHost(t *testing.T) {
 		ID: 0, Data: []byte(rulesData),
 	}}
 
-	clientNames := map[string]string{
-		cliID: cliName,
-	}
-
 	dnsFilter, err := New(&Config{
 		Logger: testLogger,
-		ApplyClientFiltering: func(clientID string, cliAddr netip.Addr, setts *Settings) {
-			setts.ClientName = clientNames[clientID]
-		},
 	}, filters)
 	require.NoError(t, err)
 
@@ -249,16 +225,6 @@ func TestDNSFilter_HandleCheckHost(t *testing.T) {
 			}},
 		},
 	}, {
-		name: "blocked_client",
-		url:  blockedClientURL,
-		want: &checkHostResp{
-			Reason: reasonNames[FilteredBlockList],
-			Rule:   blockedClientRule,
-			Rules: []*checkHostRespRule{{
-				Text: blockedClientRule,
-			}},
-		},
-	}, {
 		name: "allowed_qtype",
 		url:  allowedQTypeURL,
 		want: &checkHostResp{
@@ -275,24 +241,6 @@ func TestDNSFilter_HandleCheckHost(t *testing.T) {
 			Rules: []*checkHostRespRule{{
 				Text: blockedQTypeRule,
 			}},
-		},
-	}, {
-		name: "blocked_client_qtype",
-		url:  blockedClientQTypeURL,
-		want: &checkHostResp{
-			Reason: reasonNames[FilteredBlockList],
-			Rule:   blockedClientQTypeRule,
-			Rules: []*checkHostRespRule{{
-				Text: blockedClientQTypeRule,
-			}},
-		},
-	}, {
-		name: "allowed_client_qtype",
-		url:  allowedClientQTypeURL,
-		want: &checkHostResp{
-			Reason: reasonNames[NotFilteredNotFound],
-			Rule:   "",
-			Rules:  []*checkHostRespRule{},
 		},
 	}}
 

@@ -24,8 +24,10 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/AdguardTeam/AdGuardHome/internal/aghnet"
 	"github.com/AdguardTeam/AdGuardHome/internal/filtering"
 	"github.com/AdguardTeam/AdGuardHome/internal/querylog"
+	"github.com/AdguardTeam/AdGuardHome/internal/stats"
 	"github.com/AdguardTeam/golibs/errors"
 	"github.com/AdguardTeam/golibs/logutil/slogutil"
 	"github.com/miekg/dns"
@@ -184,6 +186,10 @@ type Config struct {
 	// that they can be analyzed in the admin UI.
 	QueryLog querylog.QueryLog
 
+	// Stats, if not nil, receives the SNI/QUIC connection counts for the
+	// overview statistics.
+	Stats stats.Interface
+
 	// Params are the settings read from the configuration file.
 	Params
 }
@@ -219,6 +225,10 @@ type Filter struct {
 	// queryLog is used to record the blocked connections.  It's nil if the
 	// query log is not available.
 	queryLog querylog.QueryLog
+
+	// stats receives the connection counts for the overview statistics.  It
+	// may be nil.
+	stats stats.Interface
 
 	// bufferedBytes is the total number of the handshake bytes kept in the
 	// connection table.  It's protected by mu.
@@ -262,10 +272,13 @@ type Filter struct {
 	quicProbes map[flowKey]*quicProbe
 }
 
-// flowKey uniquely identifies a TCP connection.
+// flowKey uniquely identifies an inspected connection.  isUDP separates QUIC
+// flows from TCP flows that happen to use the same address pair.
 type flowKey struct {
 	src netip.AddrPort
 	dst netip.AddrPort
+
+	isUDP bool
 }
 
 // flow is the state of a single inspected connection.
@@ -345,6 +358,7 @@ func New(c *Config) (f *Filter, err error) {
 		filter:    c.Filter,
 		flows:     map[flowKey]*flow{},
 		queryLog:  c.QueryLog,
+		stats:     c.Stats,
 		ports:     slices.Clone(c.Ports),
 		httpPorts: slices.Clone(c.HTTPPorts),
 		queueNum:  c.QueueNum,
@@ -624,7 +638,20 @@ func (f *Filter) inspect(p *packet) (res inspection) {
 func (f *Filter) decide(key flowKey, blocked bool) {
 	f.mu.Lock()
 	fl := f.flows[key]
-	if fl != nil {
+	if fl == nil {
+		now := time.Now()
+		if !f.evictLocked(now, maxFlows) {
+			f.mu.Unlock()
+
+			return
+		}
+
+		f.flows[key] = &flow{
+			seen:    now,
+			decided: true,
+			blocked: blocked,
+		}
+	} else {
 		fl.decided = true
 		fl.blocked = blocked
 		f.releaseLocked(fl)
@@ -768,6 +795,12 @@ func (f *Filter) appendHandshakeLocked(fl *flow, data []byte) {
 		return
 	}
 
+	if room := maxHandshakeBytes - f.bufferedBytes; room <= 0 {
+		return
+	} else if int64(n) > room {
+		n = int(room)
+	}
+
 	fl.handshake = append(fl.handshake, data[:n]...)
 	f.bufferedBytes += int64(n)
 }
@@ -778,7 +811,9 @@ func (f *Filter) appendHandshakeLocked(fl *flow, data []byte) {
 // [maxPendingBytes] bytes of them, in which case the connection is left to the
 // TTL.  f.mu must be locked.
 func (f *Filter) bufferSegmentLocked(fl *flow, seq uint32, data []byte) {
-	if len(fl.pending) >= maxFlowPendingSegs || fl.buffered+len(data) > maxPendingBytes {
+	if len(fl.pending) >= maxFlowPendingSegs ||
+		fl.buffered+len(data) > maxPendingBytes ||
+		f.bufferedBytes+int64(len(data)) > maxHandshakeBytes {
 		return
 	}
 
@@ -876,51 +911,57 @@ func (f *Filter) clearLocked() {
 // admin UI.  res is the result of checking host against the filtering rules,
 // and it must not be nil.
 func (f *Filter) logConnection(p *packet, host string, res *filtering.Result) {
-	if f.queryLog == nil {
-		return
+	if f.queryLog != nil && f.queryLog.ShouldLog(host, dns.TypeA, dns.ClassINET, nil) {
+		// A TLS connection isn't a DNS request, so the question is composed
+		// to make the server name visible in the query log.  The blocked
+		// connections and the allowed ones get the reasons of the SNI
+		// filtering, which tells them apart from the DNS requests, including
+		// the allowed ones.  The rules found by the filtering engine are kept,
+		// so an allowlist hit is still visible in the details of the entry.
+		logRes := &filtering.Result{
+			Rules:      res.Rules,
+			Reason:     filtering.NotFilteredSNI,
+			IsFiltered: res.IsFiltered,
+		}
+		if res.IsFiltered {
+			logRes.Reason = filtering.FilteredSNI
+		}
+
+		req := &dns.Msg{}
+		req.SetQuestion(dns.Fqdn(host), dns.TypeA)
+		req.RecursionDesired = true
+
+		// A TLS connection has no upstream, but it does have a destination,
+		// which the DNS requests don't make visible.  Record it, so that the
+		// address the application actually connected to can be seen in the
+		// details.
+		var dst string
+		if p.dst.IsValid() {
+			dst = p.dst.String()
+		}
+
+		f.queryLog.Add(&querylog.AddParams{
+			Question: req,
+			Result:   logRes,
+			Dst:      dst,
+			ClientIP: p.src.Addr().AsSlice(),
+		})
+
+		f.counters.logged.Add(1)
 	}
 
-	// The modules of AdGuard Home have their own lists of the hosts that
-	// shouldn't be written to the query log, so respect them as well.
-	if !f.queryLog.ShouldLog(host, dns.TypeA, dns.ClassINET, nil) {
-		return
+	if f.stats != nil && f.stats.ShouldCount(host, dns.TypeA, dns.ClassINET, nil) {
+		resCode := stats.RNotFiltered
+		if res.IsFiltered {
+			resCode = stats.RFiltered
+		}
+
+		f.stats.Update(&stats.Entry{
+			Domain: aghnet.NormalizeDomain(host),
+			Client: p.src.Addr().String(),
+			Result: resCode,
+		})
 	}
-
-	// A TLS connection isn't a DNS request, so the question is composed to
-	// make the server name visible in the query log.  The blocked connections
-	// and the allowed ones get the reasons of the SNI filtering, which tells
-	// them apart from the DNS requests, including the allowed ones.  The rules
-	// found by the filtering engine are kept, so an allowlist hit is still
-	// visible in the details of the entry.
-	logRes := &filtering.Result{
-		Rules:      res.Rules,
-		Reason:     filtering.NotFilteredSNI,
-		IsFiltered: res.IsFiltered,
-	}
-	if res.IsFiltered {
-		logRes.Reason = filtering.FilteredSNI
-	}
-
-	req := &dns.Msg{}
-	req.SetQuestion(dns.Fqdn(host), dns.TypeA)
-	req.RecursionDesired = true
-
-	// A TLS connection has no upstream, but it does have a destination, which
-	// the DNS requests don't make visible.  Record it, so that the address the
-	// application actually connected to can be seen in the details.
-	var dst string
-	if p.dst.IsValid() {
-		dst = p.dst.String()
-	}
-
-	f.queryLog.Add(&querylog.AddParams{
-		Question: req,
-		Result:   logRes,
-		Dst:      dst,
-		ClientIP: p.src.Addr().AsSlice(),
-	})
-
-	f.counters.logged.Add(1)
 }
 
 // evictLocked removes the connections that are needed the least to make room
@@ -1062,11 +1103,15 @@ func (f *Filter) isQUICPort(port uint16) bool {
 func (f *Filter) inspectQUIC(p *packet) (res inspection) {
 	res.verdict = verdictAccept
 
-	if p == nil || !p.isUDP || p.truncated || p.fragmented {
+	if p == nil || !p.isUDP {
 		return res
 	}
 
 	if !f.isQUICPort(p.dst.Port()) {
+		return res
+	}
+
+	if p.truncated || p.fragmented {
 		return res
 	}
 
@@ -1079,14 +1124,30 @@ func (f *Filter) inspectQUIC(p *packet) (res inspection) {
 
 	now := time.Now()
 	paused := !f.protectionActive(now)
-	key := flowKey{src: p.src, dst: p.dst}
+	key := flowKey{src: p.src, dst: p.dst, isUDP: true}
+
+	// Reuse the verdict flow table for QUIC Initial retransmissions.  The
+	// short-header fast path above stays free of the flow-table lock.
+	f.mu.Lock()
+	fl := f.flows[key]
+	if fl != nil && fl.decided {
+		blocked := fl.blocked
+		f.mu.Unlock()
+
+		if blocked && !paused {
+			res.verdict = verdictDrop
+		}
+
+		return res
+	}
+	f.mu.Unlock()
 
 	sni, extra, segs, err := parseQUICInitialCryptoAll(p.payload)
 	names := quicCandidateNames(sni, extra)
 	switch {
 	case err == nil && len(names) > 0:
 		f.counters.sni.Add(1)
-		f.decideQUIC(p, names, paused, &res)
+		f.decideQUIC(p, key, names, paused, &res)
 		f.dropQUICProbe(key)
 
 		return res
@@ -1095,7 +1156,7 @@ func (f *Filter) inspectQUIC(p *packet) (res inspection) {
 		// visible, so it is used for explicit blocking only; the connection
 		// is allowed otherwise.
 		f.counters.sni.Add(1)
-		f.decideQUIC(p, names, paused, &res)
+		f.decideQUIC(p, key, names, paused, &res)
 		f.dropQUICProbe(key)
 
 		return res
@@ -1117,11 +1178,11 @@ func (f *Filter) inspectQUIC(p *packet) (res inspection) {
 	switch {
 	case err == nil && len(names) > 0:
 		f.counters.sni.Add(1)
-		f.decideQUIC(p, names, paused, &res)
+		f.decideQUIC(p, key, names, paused, &res)
 		f.dropQUICProbe(key)
 	case errors.Is(err, errQUICECH) && len(names) > 0:
 		f.counters.sni.Add(1)
-		f.decideQUIC(p, names, paused, &res)
+		f.decideQUIC(p, key, names, paused, &res)
 		f.dropQUICProbe(key)
 	case clientHelloComplete(assembled):
 		// A complete ClientHello without a usable server name (IP literal,
@@ -1152,6 +1213,7 @@ func quicCandidateNames(first string, extra []string) (names []string) {
 // protection is active.  The names are already normalized by the SNI parser.
 func (f *Filter) decideQUIC(
 	p *packet,
+	key flowKey,
 	names []string,
 	paused bool,
 	res *inspection,
@@ -1169,6 +1231,7 @@ func (f *Filter) decideQUIC(
 		r := f.checkHost(name)
 		if r.IsFiltered {
 			f.logConnection(p, name, r)
+			f.decide(key, !paused)
 			if !paused {
 				res.verdict = verdictDrop
 			}
@@ -1183,6 +1246,7 @@ func (f *Filter) decideQUIC(
 
 	if allowedRes != nil {
 		f.logConnection(p, allowedName, allowedRes)
+		f.decide(key, false)
 	}
 }
 
@@ -1413,11 +1477,18 @@ func (f *Filter) isTLSHandshake(b []byte) (ok bool) {
 	payload := tcp[tcpHdrLen:]
 
 	// A TLS record containing a ClientHello starts with the handshake record
-	// type, the TLS major version, and the ClientHello handshake type.
-	return len(payload) >= 6 &&
-		payload[0] == tlsRecordHandshake &&
-		payload[1] == tlsVersionMajor &&
-		payload[5] == tlsHandshakeClientHello
+	// type, the TLS major version, and the ClientHello handshake type.  The
+	// first packet may contain only a prefix of this header; keep the flow so
+	// that the rest of the ClientHello can still be inspected.
+	if len(payload) == 0 || payload[0] != tlsRecordHandshake {
+		return false
+	}
+
+	if len(payload) >= 2 && payload[1] != tlsVersionMajor {
+		return false
+	}
+
+	return len(payload) < 6 || payload[5] == tlsHandshakeClientHello
 }
 
 // sniffName returns the host name carried by the beginning of a connection.

@@ -608,12 +608,6 @@
         'example': 'google.com'
         'schema':
           'type': 'string'
-      - 'name': 'client'
-        'in': 'query'
-        'description': 'Optional ClientID or client IP address'
-        'example': '192.0.2.1'
-        'schema':
-          'type': 'string'
       - 'name': 'qtype'
         'in': 'query'
         'description': 'Optional DNS type'
@@ -2084,18 +2078,10 @@
           'description': 'IP, CIDR, MAC, or ClientID.'
           'items':
             'type': 'string'
-        'use_global_settings':
-          'type': 'boolean'
-        'filtering_enabled':
-          'type': 'boolean'
         'upstreams':
           'type': 'array'
           'items':
             'type': 'string'
-        'tags':
-          'items':
-            'type': 'string'
-          'type': 'array'
         'ignore_querylog':
           'description': |
             NOTE: If `ignore_querylog` is not set in HTTP API `GET /clients/add`
@@ -2189,8 +2175,6 @@
       - 'cli42':
           'name': 'Client 42'
           'ids': ['cli42']
-          'use_global_settings': true
-          'filtering_enabled': true
           'upstreams': []
           'whois_info': {}
           'disallowed': false
@@ -2200,8 +2184,6 @@
       - '1.2.3.4':
           'name': 'Client 1-2-3-4'
           'ids': ['1.2.3.4']
-          'use_global_settings': true
-          'filtering_enabled': true
           'upstreams': []
           'whois_info': {}
           'disallowed': false
@@ -2254,10 +2236,6 @@
           'description': 'IP, CIDR, MAC, or ClientID.'
           'items':
             'type': 'string'
-        'use_global_settings':
-          'type': 'boolean'
-        'filtering_enabled':
-          'type': 'boolean'
         'upstreams':
           'type': 'array'
           'items':
@@ -2291,10 +2269,6 @@
           '$ref': '#/components/schemas/ClientsArray'
         'auto_clients':
           '$ref': '#/components/schemas/ClientsAutoArray'
-        'supported_tags':
-          'items':
-            'type': 'string'
-          'type': 'array'
     'ClientsArray':
       'type': 'array'
       'items':

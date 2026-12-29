@@ -36,11 +36,7 @@ type clientJSON struct {
 	Name  string      `json:"name"`
 
 	IDs       []string `json:"ids"`
-	Tags      []string `json:"tags"`
 	Upstreams []string `json:"upstreams"`
-
-	FilteringEnabled  bool `json:"filtering_enabled"`
-	UseGlobalSettings bool `json:"use_global_settings"`
 
 	IgnoreQueryLog   aghalg.NullBool `json:"ignore_querylog"`
 	IgnoreStatistics aghalg.NullBool `json:"ignore_statistics"`
@@ -58,12 +54,10 @@ type runtimeClientJSON struct {
 	Source client.Source `json:"source"`
 }
 
-// clientListJSON contains lists of persistent clients, runtime clients and also
-// supported tags.
+// clientListJSON contains lists of persistent clients and runtime clients.
 type clientListJSON struct {
 	Clients        []*clientJSON       `json:"clients"`
 	RuntimeClients []runtimeClientJSON `json:"auto_clients"`
-	Tags           []string            `json:"supported_tags"`
 }
 
 // whoisOrEmpty returns a WHOIS client information or a pointer to an empty
@@ -105,8 +99,6 @@ func (clients *clientsContainer) handleGetClients(w http.ResponseWriter, r *http
 
 		return true
 	})
-
-	data.Tags = clients.storage.AllowedTags()
 
 	aghhttp.WriteJSONResponseOK(ctx, clients.logger, w, r, data)
 }
@@ -179,10 +171,7 @@ func (clients *clientsContainer) jsonToClient(
 	}
 
 	c.Name = cj.Name
-	c.Tags = cj.Tags
 	c.Upstreams = cj.Upstreams
-	c.UseOwnSettings = !cj.UseGlobalSettings
-	c.FilteringEnabled = cj.FilteringEnabled
 
 	return c, nil
 }
@@ -190,11 +179,8 @@ func (clients *clientsContainer) jsonToClient(
 // clientToJSON converts persistent client object to JSON object.
 func clientToJSON(c *client.Persistent) (cj *clientJSON) {
 	return &clientJSON{
-		Name:                c.Name,
-		IDs:                 c.Identifiers(),
-		Tags:                c.Tags,
-		UseGlobalSettings: !c.UseOwnSettings,
-		FilteringEnabled:  c.FilteringEnabled,
+		Name: c.Name,
+		IDs:  c.Identifiers(),
 
 		Upstreams: c.Upstreams,
 

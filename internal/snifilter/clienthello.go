@@ -126,57 +126,95 @@ func parseClientHello(b []byte) (name string, err error) {
 	}
 
 	msgLen := int(b[1])<<16 | int(b[2])<<8 | int(b[3])
-	if len(b) < 4+msgLen {
+	complete := len(b) >= 4+msgLen
+	// A ClientHello larger than the handshake budget can never be completed.
+	// Parse its available prefix, so that an early SNI is still visible
+	// instead of leaving the connection undecided forever.
+	allowPartial := msgLen > maxHandshakeSize && len(b) >= maxHandshakeSize
+	if !complete && !allowPartial {
 		return "", errNeedMore
 	}
 
-	// Discard the rest of the handshake stream, it can only contain the
-	// messages that follow the ClientHello.
-	b = b[4 : 4+msgLen]
+	if complete {
+		// Discard the rest of the handshake stream, it can only contain the
+		// messages that follow the ClientHello.
+		b = b[4 : 4+msgLen]
+	} else {
+		b = b[4:]
+	}
 
 	// Skip legacy_version (2 octets) and random (32 octets).
 	off := 34
 	if len(b) < off {
+		if !complete {
+			return "", errNeedMore
+		}
+
 		return "", errNotTLS
 	}
 
 	// Skip legacy_session_id.
 	if off+1 > len(b) {
+		if !complete {
+			return "", errNeedMore
+		}
+
 		return "", errNotTLS
 	}
 	off += 1 + int(b[off])
 
 	// Skip cipher_suites.
 	if off+2 > len(b) {
+		if !complete {
+			return "", errNeedMore
+		}
+
 		return "", errNotTLS
 	}
 	off += 2 + int(binary.BigEndian.Uint16(b[off:off+2]))
 
 	// Skip legacy_compression_methods.
 	if off+1 > len(b) {
+		if !complete {
+			return "", errNeedMore
+		}
+
 		return "", errNotTLS
 	}
 	off += 1 + int(b[off])
 
 	if off == len(b) {
+		if !complete {
+			return "", errNeedMore
+		}
+
 		// No extensions, and thus no server name.
 		return "", nil
 	}
 
 	if off+2 > len(b) {
+		if !complete {
+			return "", errNeedMore
+		}
+
 		return "", errNotTLS
 	}
 	extLen := int(binary.BigEndian.Uint16(b[off : off+2]))
 	off += 2
-	if off+extLen > len(b) {
+	if complete && off+extLen > len(b) {
 		return "", errNotTLS
 	}
-	extensions := b[off : off+extLen]
+	extEnd := min(off+extLen, len(b))
+	extensions := b[off:extEnd]
 
 	for len(extensions) >= 4 {
 		extType := int(binary.BigEndian.Uint16(extensions[:2]))
 		extLen := int(binary.BigEndian.Uint16(extensions[2:4]))
 		if 4+extLen > len(extensions) {
+			if !complete {
+				return "", errNeedMore
+			}
+
 			return "", errNotTLS
 		}
 
@@ -185,6 +223,10 @@ func parseClientHello(b []byte) (name string, err error) {
 		}
 
 		extensions = extensions[4+extLen:]
+	}
+
+	if off+extLen > len(b) || !complete {
+		return "", errNeedMore
 	}
 
 	return "", nil

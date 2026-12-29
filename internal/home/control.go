@@ -184,6 +184,7 @@ func (web *webAPI) registerControlHandlers() {
 	web.httpReg.Register(http.MethodPost, "/control/update", web.handleUpdate)
 
 	web.httpReg.Register(http.MethodGet, "/control/status", web.handleStatus)
+	web.httpReg.Register(http.MethodGet, "/control/sni_stats", web.handleSNIStats)
 	web.httpReg.Register(
 		http.MethodPost,
 		"/control/i18n/change_language",

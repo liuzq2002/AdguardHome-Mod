@@ -14,7 +14,6 @@ import (
 	"github.com/AdguardTeam/AdGuardHome/internal/aghnet"
 	"github.com/AdguardTeam/AdGuardHome/internal/arpdb"
 	"github.com/AdguardTeam/AdGuardHome/internal/client"
-	"github.com/AdguardTeam/AdGuardHome/internal/filtering"
 	"github.com/AdguardTeam/AdGuardHome/internal/querylog"
 	"github.com/AdguardTeam/AdGuardHome/internal/whois"
 	"github.com/AdguardTeam/golibs/errors"
@@ -72,7 +71,6 @@ func (clients *clientsContainer) Init(
 	objects []*clientObject,
 	etcHosts *aghnet.HostsContainer,
 	arpDB arpdb.Interface,
-	filteringConf *filtering.Config,
 	sigHdlr *signalHandler,
 	confModifier agh.ConfigModifier,
 	httpReg aghhttp.Registrar,
@@ -124,8 +122,6 @@ func (clients *clientsContainer) Init(
 
 	sigHdlr.addClientStorage(clients.storage)
 
-	filteringConf.ApplyClientFiltering = clients.storage.ApplyClientFiltering
-
 	return nil
 }
 
@@ -150,7 +146,6 @@ type clientObject struct {
 	Name string `yaml:"name"`
 
 	IDs       []string `yaml:"ids"`
-	Tags      []string `yaml:"tags"`
 	Upstreams []string `yaml:"upstreams"`
 
 	// UID is the unique identifier of the persistent client.
@@ -163,9 +158,6 @@ type clientObject struct {
 
 	// UpstreamsCacheEnabled indicates if the DNS cache is enabled.
 	UpstreamsCacheEnabled bool `yaml:"upstreams_cache_enabled"`
-
-	UseGlobalSettings bool `yaml:"use_global_settings"`
-	FilteringEnabled  bool `yaml:"filtering_enabled"`
 
 	IgnoreQueryLog   bool `yaml:"ignore_querylog"`
 	IgnoreStatistics bool `yaml:"ignore_statistics"`
@@ -180,8 +172,6 @@ func (o *clientObject) toPersistent() (cli *client.Persistent, err error) {
 
 		UID: o.UID,
 
-		UseOwnSettings:        !o.UseGlobalSettings,
-		FilteringEnabled:      o.FilteringEnabled,
 		IgnoreQueryLog:        o.IgnoreQueryLog,
 		IgnoreStatistics:      o.IgnoreStatistics,
 		UpstreamsCacheEnabled: o.UpstreamsCacheEnabled,
@@ -200,8 +190,6 @@ func (o *clientObject) toPersistent() (cli *client.Persistent, err error) {
 		}
 	}
 
-	cli.Tags = slices.Clone(o.Tags)
-
 	return cli, nil
 }
 
@@ -217,13 +205,10 @@ func (clients *clientsContainer) forConfig() (objs []*clientObject) {
 			Name: cli.Name,
 
 			IDs:       cli.Identifiers(),
-			Tags:      slices.Clone(cli.Tags),
 			Upstreams: slices.Clone(cli.Upstreams),
 
 			UID: cli.UID,
 
-			UseGlobalSettings:     !cli.UseOwnSettings,
-			FilteringEnabled:      cli.FilteringEnabled,
 			IgnoreQueryLog:        cli.IgnoreQueryLog,
 			IgnoreStatistics:      cli.IgnoreStatistics,
 			UpstreamsCacheEnabled: cli.UpstreamsCacheEnabled,

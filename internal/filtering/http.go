@@ -554,17 +554,6 @@ func (d *DNSFilter) handleCheckHost(w http.ResponseWriter, r *http.Request) {
 	setts.FilteringEnabled = true
 	setts.ProtectionEnabled = true
 
-	cli := query.Get("client")
-	addr, err := netip.ParseAddr(cli)
-	if err == nil {
-		d.ApplyAdditionalFiltering(addr, "", setts)
-	} else if cli != "" {
-		// TODO(s.chzhen):  Set [Settings.ClientName] once urlfilter supports
-		// multiple client names.  This will handle the case when a rule exists
-		// but the persistent client does not.
-		d.ApplyAdditionalFiltering(netip.Addr{}, cli, setts)
-	}
-
 	result, err := d.CheckHost(host, qType, setts)
 	if err != nil {
 		aghhttp.ErrorAndLog(

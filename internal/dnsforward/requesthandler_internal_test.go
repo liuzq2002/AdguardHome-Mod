@@ -46,10 +46,9 @@ func TestServer_ServeDNS(t *testing.T) {
 	}}
 
 	f, err := filtering.New(&filtering.Config{
-		Logger:               testLogger,
-		ProtectionEnabled:    true,
-		ApplyClientFiltering: applyEmptyClientFiltering,
-		BlockingMode:         filtering.BlockingModeDefault,
+		Logger:            testLogger,
+		ProtectionEnabled: true,
+		BlockingMode:      filtering.BlockingModeDefault,
 	}, filters)
 	require.NoError(t, err)
 	f.SetEnabled(true)

@@ -167,38 +167,6 @@ export const unblockDomain = async (domain: string): Promise<boolean> => {
     return true;
 };
 
-export const blockDomainForClient = async (domain: string, client: string): Promise<boolean> => {
-    const previousRules = state.userRules || '';
-    const rule = `||${domain}^$client=${client}`;
-    const currentRules = splitByNewLine(previousRules);
-
-    if (currentRules.includes(rule)) {
-        return true;
-    }
-
-    const updatedRules = [...currentRules.filter((r: string) => r !== `@@${rule}`), rule];
-    const didSave = await setRules(`${updatedRules.join('\n')}\n`);
-
-    if (!didSave) {
-        return false;
-    }
-
-    addSuccessToast(
-        createUndoToast(
-            intl.getMessage('user_rules_rule_added_to_custom_filtering_rules'),
-            intl.getMessage('notify_undo'),
-            async () => {
-                const didUndo = await setRules(previousRules);
-                if (didUndo) {
-                    await getFilteringStatus();
-                }
-            },
-        ),
-    );
-    await getFilteringStatus();
-    return true;
-};
-
 export const BLOCK_ACTIONS = {
     BLOCK: 'block' as const,
     UNBLOCK: 'unblock' as const,
@@ -253,18 +221,6 @@ export const toggleBlocking = async (
     );
     await getFilteringStatus();
     return true;
-};
-
-export const toggleBlockingForClient = (type: BlockAction, domain: string, client: string) => {
-    const escapedClientName = client
-        .replace(/'/g, "\\'")
-        .replace(/"/g, '\\"')
-        .replace(/,/g, '\\,')
-        .replace(/\|/g, '\\|');
-    const baseRule = `||${domain}^$client='${escapedClientName}'`;
-    const baseUnblocking = `@@${baseRule}`;
-
-    return toggleBlocking(type, domain, baseRule, baseUnblocking);
 };
 
 export const addFilter = async (url: string, name: string, whitelist: boolean) => {
@@ -402,7 +358,7 @@ export const setFiltersConfig = async (config: FilterConfig) => {
 };
 
 export const checkHost = async (
-    host: string | { name: string; client?: string; qtype?: string },
+    host: string | { name: string; qtype?: string },
 ): Promise<boolean> => {
     setState('processingCheck', true);
     try {
